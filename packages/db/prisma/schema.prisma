@@ -1,0 +1,462 @@
+// SupportFlow AI schema.
+//
+// TENANCY RULE: every tenant-owned table carries organisationId, and child rows
+// reference their parent through a COMPOSITE foreign key (parentId, organisationId).
+// The database therefore refuses a row whose organisation differs from its parent's
+// (e.g. a chunk in org A pointing at a document in org B, or a ticket whose
+// customer is not a member of the ticket's organisation).
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/client"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  ADMIN
+  AGENT
+  CUSTOMER
+}
+
+enum MembershipStatus {
+  ACTIVE
+  REMOVED // memberships are never hard-deleted: tickets/history keep pointing at them
+}
+
+enum DocumentStatus {
+  UPLOADED
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum MessageRole {
+  CUSTOMER
+  ASSISTANT
+  SYSTEM
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  WAITING_FOR_CUSTOMER
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+enum TicketEventType {
+  CREATED
+  STATUS_CHANGED
+  ASSIGNED
+  PRIORITY_CHANGED
+  COMMENT_ADDED
+  HANDOFF_REQUESTED
+}
+
+enum NotificationType {
+  TICKET_ASSIGNED
+  CUSTOMER_REPLY
+  AGENT_REPLY
+  STATUS_CHANGED
+  HUMAN_HANDOFF
+}
+
+enum PendingActionStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  EXPIRED
+}
+
+// State-changing things the assistant may PROPOSE. Read-only tools (ticket status) need no pending action.
+enum ActionTool {
+  CREATE_SUPPORT_TICKET
+  REQUEST_HUMAN_HANDOFF
+}
+
+enum AiUsageKind {
+  EMBED_DOCUMENT
+  EMBED_QUERY
+  GENERATE
+}
+
+enum AiOutcome {
+  ANSWERED
+  ABSTAINED
+  ESCALATED
+  ERROR
+}
+
+// ───────────── identity & tenancy ─────────────
+
+model User {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  email        String   @unique // stored lower-cased by the application
+  name         String
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships        OrganisationMembership[]
+  sessions           Session[]
+  passwordResets     PasswordResetToken[]
+  invitationsSent    Invitation[]
+  documentsUploaded  KnowledgeDocument[]
+  auditLogs          AuditLog[]
+  ticketEvents       TicketEvent[]
+  aiUsage            AiUsageRecord[]
+
+  @@map("users")
+}
+
+model Organisation {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  name      String
+  slug      String   @unique // public identifier used in the customer portal URL
+  settings  Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  memberships   OrganisationMembership[]
+  invitations   Invitation[]
+  documents     KnowledgeDocument[]
+  chunks        DocumentChunk[]
+  conversations Conversation[]
+  messages      Message[]
+  pendingActions PendingAction[]
+  tickets       Ticket[]
+  comments      TicketComment[]
+  events        TicketEvent[]
+  notifications Notification[]
+  aiUsage       AiUsageRecord[]
+  sessions      Session[]
+  auditLogs     AuditLog[]
+
+  @@map("organisations")
+}
+
+// A user's role is per organisation: one person can be an agent at A and a customer at B.
+model OrganisationMembership {
+  organisationId String           @db.Uuid
+  userId         String           @db.Uuid
+  role           Role
+  status         MembershipStatus @default(ACTIVE)
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  organisation Organisation @relation(fields: [organisationId], references: [id], onDelete: Restrict)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  conversations     Conversation[]
+  pendingActions    PendingAction[]
+  ticketsRequested  Ticket[]        @relation("TicketCustomer")
+  ticketsAssigned   Ticket[]        @relation("TicketAssignee")
+  comments          TicketComment[]
+  notifications     Notification[]
+
+  @@id([organisationId, userId])
+  @@index([userId])
+  @@map("organisation_memberships")
+}
+
+model Invitation {
+  id             String    @id @default(uuid(7)) @db.Uuid
+  organisationId String    @db.Uuid
+  email          String
+  role           Role // staff roles only (CHECK constraint in migration)
+  tokenHash      String    @unique // sha256 of the emailed token; the raw token is never stored
+  invitedById    String    @db.Uuid
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  organisation Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  invitedBy    User         @relation(fields: [invitedById], references: [id], onDelete: Restrict)
+
+  @@index([organisationId, email])
+  @@map("invitations")
+}
+
+// Durable source of truth for sessions. Redis is a read-through cache in front of it.
+model Session {
+  id                   String   @id @default(uuid(7)) @db.Uuid
+  tokenHash            String   @unique // sha256 of the cookie value
+  userId               String   @db.Uuid
+  activeOrganisationId String?  @db.Uuid
+  expiresAt            DateTime
+  createdAt            DateTime @default(now())
+
+  user               User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  activeOrganisation Organisation? @relation(fields: [activeOrganisationId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid(7)) @db.Uuid
+  userId    String    @db.Uuid
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("password_reset_tokens")
+}
+
+// ───────────── knowledge base ─────────────
+
+model KnowledgeDocument {
+  id               String         @id @default(uuid(7)) @db.Uuid
+  organisationId   String         @db.Uuid
+  title            String
+  originalFilename String
+  category         String?
+  storageKey       String // key inside the storage backend, never a public URL
+  mimeType         String
+  sizeBytes        Int
+  checksum         String // sha256 of the file, detects duplicates
+  status           DocumentStatus @default(UPLOADED)
+  errorMessage     String?
+  pageCount        Int?
+  // Which model produced this document's vectors (e.g. "gemini:gemini-embedding-2:768"). Retrieval only
+  // compares a query against chunks from the SAME model; vectors from different models are not comparable.
+  embeddingModel   String?
+  processedAt      DateTime?
+  version          Int            @default(1)
+  uploadedById     String         @db.Uuid
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  organisation Organisation    @relation(fields: [organisationId], references: [id], onDelete: Restrict)
+  uploadedBy   User            @relation(fields: [uploadedById], references: [id], onDelete: Restrict)
+  chunks       DocumentChunk[]
+
+  @@unique([id, organisationId]) // target of the composite FK from chunks
+  @@unique([organisationId, checksum]) // the same file cannot be uploaded twice into one organisation (race-proof)
+  @@index([organisationId, status])
+  @@index([organisationId, category])
+  @@index([status, updatedAt]) // the worker's "stuck documents" sweeper scans across organisations
+  @@map("knowledge_documents")
+}
+
+model DocumentChunk {
+  id             String  @id @default(uuid(7)) @db.Uuid
+  organisationId String  @db.Uuid
+  documentId     String  @db.Uuid
+  chunkIndex     Int
+  pageNumber     Int?
+  content        String
+  tokenCount     Int?
+  // 768-dim embedding (see docs/decisions.md ADR-010). Written/queried with raw SQL in Phase 4.
+  embedding      Unsupported("vector(768)")?
+  createdAt      DateTime @default(now())
+
+  organisation Organisation      @relation(fields: [organisationId], references: [id], onDelete: Restrict)
+  document     KnowledgeDocument @relation(fields: [documentId, organisationId], references: [id, organisationId], onDelete: Cascade)
+
+  @@unique([documentId, chunkIndex])
+  @@index([organisationId])
+  @@map("document_chunks")
+}
+
+// ───────────── AI conversations ─────────────
+
+model Conversation {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organisationId String   @db.Uuid
+  customerId     String   @db.Uuid
+  title          String? // first question, shortened, for the conversation list
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organisation Organisation           @relation(fields: [organisationId], references: [id], onDelete: Restrict)
+  customer     OrganisationMembership @relation(fields: [organisationId, customerId], references: [organisationId, userId], onDelete: Restrict)
+  messages     Message[]
+  tickets      Ticket[]
+  pendingActions PendingAction[]
+
+  @@unique([id, organisationId])
+  @@index([organisationId, customerId])
+  @@map("conversations")
+}
+
+model Message {
+  id             String      @id @default(uuid(7)) @db.Uuid
+  organisationId String      @db.Uuid
+  conversationId String      @db.Uuid
+  role           MessageRole
+  content        String
+  citations      Json? // [{n, documentId, title, page, chunkId, snippet}] (the shared Citation type) rebuilt from DB rows, never from model text
+  // How an assistant message was produced: outcome, abstain reason, retrieved chunk ids + scores, timings, token usage.
+  // Never shown to customers; used for analytics, debugging and the evaluation harness.
+  meta           Json?
+  createdAt      DateTime    @default(now())
+
+  organisation Organisation @relation(fields: [organisationId], references: [id], onDelete: Restrict)
+  conversation Conversation @relation(fields: [conversationId, organisationId], references: [id, organisationId], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
+
+// A proposal made by the assistant that only a CUSTOMER's explicit confirmation can turn into an action.
+// The row is the server-side source of truth: what is shown to the customer, who may confirm it, and until when.
+model PendingAction {
+  id             String              @id @default(uuid(7)) @db.Uuid
+  organisationId String              @db.Uuid
+  customerId     String              @db.Uuid
+  conversationId String              @db.Uuid
+  tool           ActionTool
+  args           Json // validated + normalised arguments (the customer can edit some of them before confirming)
+  status         PendingActionStatus @default(PENDING)
+  expiresAt      DateTime
+  result         Json? // set on confirmation: { ticketId, ref }
+  createdAt      DateTime            @default(now())
+  resolvedAt     DateTime?
+
+  organisation Organisation           @relation(fields: [organisationId], references: [id], onDelete: Restrict)
+  customer     OrganisationMembership @relation(fields: [organisationId, customerId], references: [organisationId, userId], onDelete: Restrict)
+  conversation Conversation           @relation(fields: [conversationId, organisationId], references: [id, organisationId], onDelete: Cascade)
+
+  @@index([conversationId, status])
+  @@index([organisationId, customerId, status])
+  @@map("pending_actions")
+}
+
+// ───────────── tickets ─────────────
+
+model Ticket {
+  id              String         @id @default(uuid(7)) @db.Uuid
+  organisationId  String         @db.Uuid
+  customerId      String         @db.Uuid
+  assignedAgentId String?        @db.Uuid
+  conversationId  String?        @db.Uuid
+  subject         String
+  description     String
+  category        String?
+  priority        TicketPriority @default(MEDIUM)
+  status          TicketStatus   @default(OPEN)
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  resolvedAt      DateTime?
+
+  organisation Organisation            @relation(fields: [organisationId], references: [id], onDelete: Restrict)
+  customer     OrganisationMembership  @relation("TicketCustomer", fields: [organisationId, customerId], references: [organisationId, userId], onDelete: Restrict)
+  assignee     OrganisationMembership? @relation("TicketAssignee", fields: [organisationId, assignedAgentId], references: [organisationId, userId], onDelete: Restrict)
+  conversation Conversation?           @relation(fields: [conversationId, organisationId], references: [id, organisationId], onDelete: Restrict)
+  comments     TicketComment[]
+  events       TicketEvent[]
+
+  @@unique([id, organisationId])
+  @@index([organisationId, status, priority])
+  @@index([organisationId, assignedAgentId])
+  @@index([organisationId, customerId])
+  @@index([organisationId, updatedAt])
+  @@map("tickets")
+}
+
+model TicketComment {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organisationId String   @db.Uuid
+  ticketId       String   @db.Uuid
+  authorId       String   @db.Uuid
+  body           String
+  isInternal     Boolean  @default(false) // internal notes are never shown to customers
+  createdAt      DateTime @default(now())
+
+  organisation Organisation           @relation(fields: [organisationId], references: [id], onDelete: Restrict)
+  ticket       Ticket                 @relation(fields: [ticketId, organisationId], references: [id, organisationId], onDelete: Cascade)
+  author       OrganisationMembership @relation(fields: [organisationId, authorId], references: [organisationId, userId], onDelete: Restrict)
+
+  @@index([ticketId, createdAt])
+  @@map("ticket_comments")
+}
+
+model TicketEvent {
+  id             String          @id @default(uuid(7)) @db.Uuid
+  organisationId String          @db.Uuid
+  ticketId       String          @db.Uuid
+  actorId        String?         @db.Uuid // null = system
+  type           TicketEventType
+  fromValue      String?
+  toValue        String?
+  createdAt      DateTime        @default(now())
+
+  organisation Organisation @relation(fields: [organisationId], references: [id], onDelete: Restrict)
+  ticket       Ticket       @relation(fields: [ticketId, organisationId], references: [id, organisationId], onDelete: Cascade)
+  actor        User?        @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([ticketId, createdAt])
+  @@map("ticket_events")
+}
+
+// ───────────── notifications, usage, audit ─────────────
+
+model Notification {
+  id             String           @id @default(uuid(7)) @db.Uuid
+  organisationId String           @db.Uuid
+  userId         String           @db.Uuid
+  type           NotificationType
+  title          String
+  body           String?
+  data           Json?
+  readAt         DateTime?
+  createdAt      DateTime         @default(now())
+
+  organisation Organisation           @relation(fields: [organisationId], references: [id], onDelete: Restrict)
+  recipient    OrganisationMembership @relation(fields: [organisationId, userId], references: [organisationId, userId], onDelete: Cascade)
+
+  @@index([userId, readAt, createdAt])
+  @@map("notifications")
+}
+
+model AiUsageRecord {
+  id             String      @id @default(uuid(7)) @db.Uuid
+  organisationId String      @db.Uuid
+  userId         String?     @db.Uuid
+  kind           AiUsageKind
+  model          String
+  tokensIn       Int         @default(0)
+  tokensOut      Int         @default(0)
+  latencyMs      Int
+  outcome        AiOutcome?
+  createdAt      DateTime    @default(now())
+
+  organisation Organisation @relation(fields: [organisationId], references: [id], onDelete: Restrict)
+  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([organisationId, createdAt])
+  @@map("ai_usage_records")
+}
+
+model AuditLog {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organisationId String?  @db.Uuid
+  actorId        String?  @db.Uuid
+  action         String // e.g. "org.created", "member.role_changed"
+  targetType     String?
+  targetId       String?
+  metadata       Json?
+  createdAt      DateTime @default(now())
+
+  organisation Organisation? @relation(fields: [organisationId], references: [id], onDelete: Restrict)
+  actor        User?         @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([organisationId, createdAt])
+  @@map("audit_logs")
+}

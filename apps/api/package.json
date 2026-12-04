@@ -1,0 +1,33 @@
+{
+  "name": "@supportflow/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch --env-file=../../.env src/server.ts",
+    "start": "tsx --env-file=../../.env src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "eval": "tsx --env-file=../../.env eval/run.ts",
+    "bench:polling": "tsx --env-file=../../.env eval/bench-polling.ts"
+  },
+  "dependencies": {
+    "@node-rs/argon2": "^2.2.2",
+    "@supportflow/db": "*",
+    "@supportflow/integrations": "^0.1.0",
+    "@supportflow/shared": "*",
+    "bullmq": "^6.7.10",
+    "cookie-parser": "^1.4.7",
+    "express": "^5.3.0",
+    "helmet": "^8.3.0",
+    "ioredis": "^5.6.0",
+    "multer": "^2.5.0",
+    "pino": "^10.4.0",
+    "pino-http": "^11.0.0"
+  },
+  "devDependencies": {
+    "@types/cookie-parser": "^1.4.10",
+    "@types/express": "^5.0.6",
+    "@types/multer": "^2.3.0"
+  }
+}

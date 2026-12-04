@@ -1,0 +1,51 @@
+name: CI
+on:
+  push: { branches: [main, master] }
+  pull_request:
+permissions: { contents: read }
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env: { POSTGRES_USER: ci, POSTGRES_PASSWORD: ci, POSTGRES_DB: supportflow_test }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ci" --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      # Throwaway service containers: these are not secrets. No Gemini key is set, so the AI layer uses its labelled offline stand-ins.
+      DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/supportflow_test
+      DATABASE_URL_TEST: postgresql://ci:ci@127.0.0.1:5432/supportflow_test
+      REDIS_URL: redis://127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm run db:generate
+      - run: npm run db:deploy
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build:server
+      - name: Production build of the web app
+        run: npm run build -w @supportflow/web
+      - name: Dependency audit (fails on critical; high findings are reviewed in docs/security.md)
+        run: npm audit --audit-level=critical
+
+  secrets-scan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: No Gemini-style keys or session cookies in tracked files
+        run: |
+          if git grep -nIE 'AQ\.[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{20,}|sf_session=[A-Za-z0-9_-]{20,}' -- . ':!*.md'; then
+            echo "Possible secret committed" >&2; exit 1
+          fi

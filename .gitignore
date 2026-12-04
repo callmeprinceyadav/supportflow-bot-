@@ -1,0 +1,12 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.data/
+dist/
+.next/
+.next-e2e/
+*.log
+storage/
+generated/
+**/e2e/shots/
