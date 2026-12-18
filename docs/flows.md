@@ -276,6 +276,129 @@ flowchart LR
 
 **Reading it.** Polling every 20 seconds was chosen over server push because the endpoint is a Redis read (measured about 1.7 ms, no database query); see ADR-066. Analytics are exact aggregates over real rows, scoped by organisation; costs appear only if you configure prices. Read notifications are deleted after 30 days, unread after 60.
 
+### 10b. Knowledge gaps (Phase 11)
+
+```mermaid
+flowchart LR
+  Q["customer question"] --> P["RAG pipeline<br/>(embeds the query once)"]
+  P -->|"ABSTAIN for a documentation reason<br/>(not attacks, leaks, plumbing)"| R["gap_signals: REFUSED<br/>question (300 chars) + query vector<br/>same transaction as the turn"]
+  V["customer: Not helpful 👎"] --> E["embed the retrieval query once"] --> NH["gap_signals: NOT_HELPFUL"]
+  V2["vote changed or withdrawn"] --> DEL["signal removed"]
+  AD["Admin: Analytics → Knowledge gaps"] --> G["GET /analytics/gaps?days&status"]
+  G --> C["newest 300 signals → average-linkage clustering (0.80)<br/>title = most central question"]
+  C --> BA{"similar to a topic<br/>marked resolved before?"}
+  BA -->|yes| FLAG["flag: Back again"]
+  BA -->|no| LIST["topics, biggest first"]
+  FLAG --> LIST
+  LIST --> TRY["Try it now: same pipeline, nothing saved"]
+  LIST --> RES["Mark resolved → resolvedAt on every signal of the topic"]
+```
+
+**Reading it.** Refusals cost nothing extra: the vector is the one the search already computed (ADR-105). Grouping happens when the admin opens the page, so topics always reflect the current questions; "resolved" is stored per question, which survives regrouping (ADR-108). The threshold and method come from measurements on real embeddings (ADR-104). Who asked is never shown, and signals are deleted after 90 days (ADR-107).
+
+### 10c. Website chat widget (Phase 12)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant V as Visitor
+  participant H as Customer website
+  participant L as widget.js (loader)
+  participant W as SupportFlow web (:8092)
+  participant A as API
+  H->>L: page includes the script tag
+  L->>W: GET /api/embed/slug/config (CORS, no cookies)
+  W->>A: proxied
+  A-->>L: enabled + allowed websites + colour
+  Note over L: button shown only if widget is on AND this website is on the list
+  V->>L: clicks the button (first time)
+  L->>W: iframe src = /embed/slug
+  W->>A: src/proxy.ts reads the list
+  W-->>V: page + Content-Security-Policy frame-ancestors = the list (else 'none')
+  Note over V,W: the browser refuses to show the chat on any other website
+  V->>W: POST /api/embed/slug/session
+  W->>A: rate limits, create GUEST user + membership + 30-day session
+  A-->>V: bearer token (kept in the iframe's localStorage)
+  V->>W: POST /api/assistant/messages (Authorization: Bearer)
+  A->>A: guest limits, daily budget (fails closed), no ticket tools
+  A-->>V: answer + sources, or a refusal that links to the support portal
+```
+
+**Reading it.** Everything the visitor's browser does after step 5 goes to SupportFlow's own address, so the website never sees the token or the conversation (ADR-111). The bearer token replaces the cookie because cookies are unreliable in cross-site iframes (ADR-113). The two brakes that protect your Gemini quota are per-address/per-guest rate limits and the organisation's daily budget (ADR-114); the "allowed websites" list only controls where the chat may be shown (ADR-116). Guests are `GUEST` members: every route is closed to them except ask, history and feedback (ADR-112).
+
+## 10d. Email: reset, invitation, reply (Phase 13)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor P as Person
+  participant W as Web / API
+  participant DB as Postgres
+  participant M as SMTP server
+  Note over P,M: Password reset: the answer never depends on the mail server or on whether the account exists
+  P->>W: request reset (email)
+  W->>DB: new token (hash only), older links deleted
+  W-->>P: 202 {ok: true} (same for unknown addresses)
+  W--)M: reset link built from PUBLIC_URL (background, TLS verified)
+  M--)P: email with a one-time link (1 hour)
+  P->>W: open link, choose a new password
+  W->>DB: claim token once, set password, end all sessions
+  Note over P,M: Invitation: the admin waits, so they are told the truth
+  P->>W: admin invites someone
+  W->>M: invitation email (awaited)
+  alt sent
+    W-->>P: emailed: true (no token in the response)
+  else email off or failed
+    W-->>P: emailed: false + the link to pass on
+  end
+  Note over P,M: Reply: public replies only, one per ticket per 10 minutes, opt-out respected
+  P->>W: agent sends a public reply
+  W->>DB: comment + in-app notification (same transaction)
+  W->>W: customer active, opted in, Redis SET NX ok?
+  W--)M: "support replied" email (background)
+```
+
+## 10e. Adding knowledge: file, FAQ or web page (Phase 15)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor A as Administrator
+  participant API as API
+  participant DB as Postgres
+  participant Q as Queue
+  participant WK as Worker
+  participant SB as Sandbox process
+  participant WEB as Public website
+  participant G as Gemini embeddings
+  alt File (PDF, Word, text)
+    A->>API: upload (type checked by content)
+    API->>DB: row (sourceType) + stored file
+  else FAQ
+    A->>API: questions and answers (JSON)
+    API->>DB: row (FAQ) + stored JSON
+  else Web page
+    A->>API: address
+    API->>API: address policy (public internet only)
+    API->>DB: row (WEB, sourceUrl)
+  end
+  API->>Q: ingest job (id + version)
+  Q->>WK: job
+  alt Web page
+    WK->>WK: policy again, then DNS lookup that refuses non-public answers
+    WK->>WEB: GET (no cookies, 20 s, 5 MB, 3 redirects, each re-checked)
+    WEB-->>WK: HTML
+  end
+  alt PDF, Word, text or web HTML
+    WK->>SB: bytes (no secrets in its environment, memory and time limits)
+    SB-->>WK: text
+  else FAQ
+    WK->>WK: one section per question
+  end
+  WK->>G: embed sections
+  WK->>DB: swap sections in one transaction, status READY
+```
+
 ## 11. Data model (core tables)
 
 ```mermaid
@@ -293,6 +416,7 @@ erDiagram
   USER ||--o{ CONVERSATION : owns
   CONVERSATION ||--o{ MESSAGE : has
   CONVERSATION ||--o{ PENDING_ACTION : proposes
+  MESSAGE ||--o| GAP_SIGNAL : "may become"
   USER ||--o{ NOTIFICATION : receives
   ORGANISATION ||--o{ AI_USAGE_RECORD : meters
   ORGANISATION ||--o{ AUDIT_LOG : logs

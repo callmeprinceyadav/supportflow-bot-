@@ -20,6 +20,8 @@ export interface PipelineResult {
   /** Follow-up questions (ANSWER only), already checked by cleanSuggestions. */
   suggestions: string[];
   reason: string | null;
+  /** The retrieval query's embedding (already computed for the search). Kept OUT of meta: it is only used to group knowledge gaps. */
+  queryVector: number[] | null;
   meta: {
     kind: AssistantKind; reason: string | null; reasonDetail?: string[]; retrievalQuery: string; minScore: number; topScore: number | null;
     retrieved: { chunkId: string; score: number }[]; selectedChunkIds: string[]; quarantinedChunkIds: string[]; embeddingModel: string; generationModel: string | null;
@@ -64,13 +66,14 @@ export async function runPipeline(deps: PipelineDeps, input: PipelineInput): Pro
   let hits: Hit[] = [];
   let selected: Source[] = [];
   let quarantinedIds: string[] = [];
+  let queryVector: number[] | null = null;
   const retrievalQuery = buildRetrievalQuery(input.history, input.question, cfg.followUpMaxChars);
 
   const finish = (kind: AssistantKind, reason: string | null, text: string, citations: Citation[] = [], suggestions: string[] = []): PipelineResult => ({
-    kind, text, citations, suggestions, reason,
+    kind, text, citations, suggestions, reason, queryVector,
     meta: {
-      kind, reason, ...(reasonDetail ? { reasonDetail } : {}), retrievalQuery, minScore: cfg.minScore, topScore: hits[0]?.score ?? null,
-      retrieved: hits.map((h) => ({ chunkId: h.chunkId, score: Number(h.score.toFixed(4)) })), selectedChunkIds: selected.map((s) => s.chunkId), quarantinedChunkIds: quarantinedIds,
+      kind, reason, ...(reasonDetail ? { reasonDetail } : {}), retrievalQuery, minScore: cfg.minScore, topScore: hits.length ? Math.max(...hits.map((h) => h.score)) : null,
+      retrieved: hits.map((h) => ({ chunkId: h.chunkId, score: Number(h.score.toFixed(4)), ...(h.keywordCover != null ? { keyword: Number(h.keywordCover.toFixed(2)) } : {}) })), selectedChunkIds: selected.map((s) => s.chunkId), quarantinedChunkIds: quarantinedIds,
       embeddingModel: embedder.id, generationModel: generation ? generation.model : null,
       timingsMs: { ...t, total: ms(started) }, tokens,
     },
@@ -81,10 +84,11 @@ export async function runPipeline(deps: PipelineDeps, input: PipelineInput): Pro
 
   // 1-2. embed the question and search ONLY this organisation's chunks made by the same embedding model
   let t0 = performance.now();
-  const queryVector = await embedder.embedQuery(retrievalQuery);
+  queryVector = await embedder.embedQuery(retrievalQuery);
   t.embed = ms(t0);
   t0 = performance.now();
-  hits = await retrieve(prisma, input.organisationId, embedder.id, queryVector, cfg.candidateLimit);
+  hits = await retrieve(prisma, input.organisationId, embedder.id, queryVector, cfg.candidateLimit,
+    cfg.hybrid ? { queryText: retrievalQuery, keywordLimit: cfg.keywordCandidates, keywordMinCover: cfg.keywordMinCover, keywordRareDf: 0 } : {});
   t.retrieve = ms(t0);
 
   // 3. evidence gate: decided from retrieval scores alone, with no model call

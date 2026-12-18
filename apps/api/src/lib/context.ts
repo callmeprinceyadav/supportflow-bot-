@@ -4,6 +4,7 @@ import type { PrismaClient } from "@supportflow/db";
 import type { EmbeddingProvider, GenerationProvider, StorageProvider } from "@supportflow/integrations";
 import type { RagConfig } from "../modules/assistant/rag-config.ts";
 import type { ApiConfig } from "../config.ts";
+import type { Mailer } from "./mailer.ts";
 
 /** Everything a service needs, passed explicitly (no hidden globals, easy to test). */
 export interface AppContext {
@@ -13,6 +14,7 @@ export interface AppContext {
   config: ApiConfig;
   storage: StorageProvider;
   jobs: JobQueue;
+  mailer: Mailer;
   ai: { embedder: EmbeddingProvider; generator: GenerationProvider };
   rag: RagConfig;
 }

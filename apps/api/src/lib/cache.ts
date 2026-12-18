@@ -44,4 +44,8 @@ export const keys = {
   publicOrg: (slug: string) => `org:public:${slug}`,
   orgName: (orgId: string) => `org:name:${orgId}`,
   rate: (bucket: string, id: string) => `rl:${bucket}:${id}`,
+  orgSlug: (orgId: string) => `org:slug:${orgId}`,
+  widget: (slug: string) => `widget:${slug}`,
+  /** Guest questions that reached the AI for one organisation on one UTC day (the daily spending cap). */
+  guestBudget: (orgId: string, day: string) => `guestbudget:${orgId}:${day}`,
 };

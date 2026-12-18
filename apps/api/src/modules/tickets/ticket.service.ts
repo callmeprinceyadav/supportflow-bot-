@@ -8,6 +8,8 @@ import { escapeLike } from "../../lib/sql.ts";
 import type { AppContext } from "../../lib/context.ts";
 import { conflict, forbidden, notFound } from "../../lib/errors.ts";
 import { bumpDashboards } from "../dashboard/dashboard.cache.ts";
+import { replyEmail } from "../../lib/mail-templates.ts";
+import { publicLink, sendInBackground } from "../../lib/mail-send.ts";
 import { invalidateUnread, notifyUsers, preview, staffAudience, ticketLabel } from "../notifications/notification.service.ts";
 
 const isStaff = (s: Scope) => s.role === "ADMIN" || s.role === "AGENT";
@@ -208,6 +210,7 @@ export async function updateTicket(ctx: AppContext, scope: Scope, ticketId: stri
 
 export async function addComment(ctx: AppContext, scope: Scope, ticketId: string, input: AddCommentInput) {
   const notified: string[] = [];
+  let replyTo: { id: string; subject: string; customerId: string } | null = null;
   const comment = await ctx.prisma.$transaction(async (tx) => {
     await lockTicket(tx, scope, ticketId);
     const t = await tx.ticket.findFirst({ where: { id: ticketId, ...visibleTo(scope) } });
@@ -231,7 +234,9 @@ export async function addComment(ctx: AppContext, scope: Scope, ticketId: string
     const data = { ticketId, ref: ticketRef(ticketId) };
     if (isStaff(scope) && !isInternal) {
       // a public reply from the team reaches the customer. INTERNAL NOTES notify nobody (and their text is never copied anywhere).
-      notified.push(...(await notifyUsers(tx, { organisationId: scope.organisationId, recipientIds: [t.customerId], type: "AGENT_REPLY", title: "New reply on your request", body: `${ticketLabel(data.ref, t.subject)}: ${preview(input.body)}`, data })));
+      const got = await notifyUsers(tx, { organisationId: scope.organisationId, recipientIds: [t.customerId], type: "AGENT_REPLY", title: "New reply on your request", body: `${ticketLabel(data.ref, t.subject)}: ${preview(input.body)}`, data });
+      notified.push(...got);
+      if (got.includes(t.customerId)) replyTo = { id: t.id, subject: t.subject, customerId: t.customerId }; // only an ACTIVE member of this organisation is emailed
     } else if (scope.role === "CUSTOMER") {
       const audience = await staffAudience(tx, scope.organisationId, t.assignedAgentId, scope.userId);
       notified.push(...(await notifyUsers(tx, { organisationId: scope.organisationId, recipientIds: audience, type: "CUSTOMER_REPLY", title: "The customer replied", body: `${ticketLabel(data.ref, t.subject)}: ${preview(input.body)}`, data })));
@@ -240,5 +245,26 @@ export async function addComment(ctx: AppContext, scope: Scope, ticketId: string
   });
   await bumpDashboards(ctx, scope.organisationId);
   await invalidateUnread(ctx, scope.organisationId, notified);
+  if (replyTo) await emailReply(ctx, scope.organisationId, replyTo, input.body);
   return comment;
+}
+
+/** One email per ticket per 10 minutes: a back-and-forth of short replies must not become a stream of messages. (The in-app notification still happens every time.) */
+const REPLY_EMAIL_GAP_SEC = 600;
+
+async function emailReply(ctx: AppContext, organisationId: string, t: { id: string; subject: string; customerId: string }, body: string): Promise<void> {
+  if (!ctx.mailer.enabled || !ctx.config.publicUrl) return;
+  try {
+    const [customer, org] = await Promise.all([
+      ctx.prisma.user.findUnique({ where: { id: t.customerId }, select: { name: true, email: true, emailNotifications: true } }),
+      ctx.prisma.organisation.findUnique({ where: { id: organisationId }, select: { name: true } }),
+    ]);
+    if (!customer || !org || !customer.emailNotifications) return;
+    const first = await ctx.redis.set(`mail:reply:${t.id}`, "1", "EX", REPLY_EMAIL_GAP_SEC, "NX");
+    if (first !== "OK") return;
+    const url = publicLink(ctx, `/app/tickets/${t.id}`)!, settingsUrl = publicLink(ctx, "/app/notifications")!;
+    sendInBackground(ctx, "ticket-reply", t.customerId, { to: customer.email, ...replyEmail({ name: customer.name, orgName: org.name, ref: ticketRef(t.id), subject: t.subject, reply: body, url, settingsUrl }) });
+  } catch (err) {
+    ctx.logger.warn({ err: err instanceof Error ? err.message : String(err) }, "reply email skipped"); // a mail problem must never fail the reply itself
+  }
 }

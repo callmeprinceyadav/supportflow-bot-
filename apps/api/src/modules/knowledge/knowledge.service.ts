@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@supportflow/db";
-import { MAX_UPLOAD_BYTES, type ListDocumentsQuery } from "@supportflow/shared";
+import { normaliseWebUrl, UnsafeUrlError } from "@supportflow/integrations";
+import { faqItemsSchema, MAX_UPLOAD_BYTES, type DocumentSource, type FaqInput, type FaqItem, type ListDocumentsQuery, type WebPageInput } from "@supportflow/shared";
 import type { AppContext } from "../../lib/context.ts";
 import { writeAudit } from "../../lib/audit.ts";
 import { AppError, conflict, isUniqueViolation, notFound } from "../../lib/errors.ts";
@@ -11,32 +12,54 @@ export interface UploadedFile { buffer: Buffer; originalname: string }
 export interface UploadFields { title?: string | undefined; category?: string | undefined }
 
 const PDF_MAGIC = "%PDF-";
+const ZIP_MAGIC = "PK\u0003\u0004";
+const MAX_WEB_PAGES = 100;
+
+/** What each kind of upload is stored as. */
+const FILE_KINDS = {
+  PDF: { ext: "pdf", mime: "application/pdf" },
+  DOCX: { ext: "docx", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" },
+  TEXT: { ext: "txt", mime: "text/plain" },
+} as const satisfies Record<string, { ext: string; mime: string }>;
+type FileSource = keyof typeof FILE_KINDS;
 
 /** Strip any path the browser sent, control characters and absurd lengths. Used for DISPLAY only; never as a file path. */
 export function cleanFilename(name: string): string {
   const base = name.split(/[\\/]/).pop() ?? "document.pdf";
   return base.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 200) || "document.pdf";
 }
-const titleFromFilename = (name: string) => cleanFilename(name).replace(/\.pdf$/i, "").slice(0, 200) || "Untitled";
+const titleFromFilename = (name: string) => cleanFilename(name).replace(/\.(pdf|docx|txt|md)$/i, "").slice(0, 200) || "Untitled";
 
 /**
- * We trust the CONTENT, not what the client claims: the claimed MIME type and the file extension are
- * client-controlled. A real PDF starts with "%PDF-". (Whether it is a *safe/parsable* PDF is the worker's problem,
- * which runs the parser outside the web process.)
+ * We trust the CONTENT, not what the client claims: the claimed MIME type and the file extension are client-controlled.
+ * The extension only chooses WHICH check applies; the bytes must then match it (a real PDF starts with "%PDF-", a real .docx is a
+ * zip, text has no NUL bytes). Whether the file is a *safe/parsable* one is the worker's problem, which parses outside the web process.
  */
-export function validatePdf(file: UploadedFile): void {
+export function validateUpload(file: UploadedFile): FileSource {
   if (!file.buffer || file.buffer.length === 0) throw new AppError(400, "EMPTY_FILE", "The file is empty");
   if (file.buffer.length > MAX_UPLOAD_BYTES) throw new AppError(413, "FILE_TOO_LARGE", `Files can be at most ${MAX_UPLOAD_BYTES / 1024 / 1024} MB`);
-  if (!/\.pdf$/i.test(file.originalname)) throw new AppError(415, "UNSUPPORTED_TYPE", "Only PDF files are supported");
-  if (file.buffer.subarray(0, PDF_MAGIC.length).toString("latin1") !== PDF_MAGIC) {
-    throw new AppError(415, "UNSUPPORTED_TYPE", "This does not look like a PDF file");
+  const name = file.originalname;
+  const head = file.buffer.subarray(0, 8).toString("latin1");
+  if (/\.pdf$/i.test(name)) {
+    if (!head.startsWith(PDF_MAGIC)) throw new AppError(415, "UNSUPPORTED_TYPE", "This does not look like a PDF file");
+    return "PDF";
   }
+  if (/\.docx$/i.test(name)) {
+    if (!head.startsWith(ZIP_MAGIC)) throw new AppError(415, "UNSUPPORTED_TYPE", "This does not look like a Word (.docx) file");
+    return "DOCX";
+  }
+  if (/\.(txt|md)$/i.test(name)) {
+    if (file.buffer.subarray(0, 8192).includes(0)) throw new AppError(415, "UNSUPPORTED_TYPE", "This does not look like a text file");
+    return "TEXT";
+  }
+  if (/\.doc$/i.test(name)) throw new AppError(415, "UNSUPPORTED_TYPE", "Old .doc files are not supported. Save the file as .docx and upload it again");
+  throw new AppError(415, "UNSUPPORTED_TYPE", "Supported files are PDF, Word (.docx), and text (.txt or .md)");
 }
 
 const sha256 = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 
 const docSelect = {
-  id: true, title: true, originalFilename: true, category: true, status: true, errorMessage: true, pageCount: true,
+  id: true, title: true, originalFilename: true, category: true, sourceType: true, sourceUrl: true, status: true, errorMessage: true, pageCount: true,
   sizeBytes: true, version: true, embeddingModel: true, createdAt: true, updatedAt: true, processedAt: true,
   uploadedBy: { select: { name: true } },
   _count: { select: { chunks: true } },
@@ -63,24 +86,25 @@ async function assertNotDuplicate(ctx: AppContext, organisationId: string, check
 }
 
 export async function createDocument(ctx: AppContext, scope: Scope, file: UploadedFile, fields: UploadFields) {
-  validatePdf(file);
+  const source = validateUpload(file);
+  const kind = FILE_KINDS[source];
   const checksum = sha256(file.buffer);
   await assertNotDuplicate(ctx, scope.organisationId, checksum);
 
   // File first, row second: a crash leaves at worst an orphan file, never a row pointing at nothing.
-  const storageKey = `${scope.organisationId}/${randomUUID()}.pdf`;
+  const storageKey = `${scope.organisationId}/${randomUUID()}.${kind.ext}`;
   await ctx.storage.put(storageKey, file.buffer);
   let doc: DocRow;
   try {
     doc = await ctx.prisma.$transaction(async (tx) => {
       const d = await tx.knowledgeDocument.create({
         data: {
-          organisationId: scope.organisationId, uploadedById: scope.userId, storageKey, checksum, mimeType: "application/pdf", sizeBytes: file.buffer.length,
+          organisationId: scope.organisationId, uploadedById: scope.userId, storageKey, checksum, mimeType: kind.mime, sizeBytes: file.buffer.length, sourceType: source,
           originalFilename: cleanFilename(file.originalname), title: fields.title ?? titleFromFilename(file.originalname), category: fields.category ?? null,
         },
         select: docSelect,
       });
-      await writeAudit(tx, { organisationId: scope.organisationId, actorId: scope.userId, action: "document.uploaded", targetType: "document", targetId: d.id, metadata: { sizeBytes: file.buffer.length } });
+      await writeAudit(tx, { organisationId: scope.organisationId, actorId: scope.userId, action: "document.uploaded", targetType: "document", targetId: d.id, metadata: { sizeBytes: file.buffer.length, source } });
       return d;
     });
   } catch (err) {
@@ -93,14 +117,17 @@ export async function createDocument(ctx: AppContext, scope: Scope, file: Upload
 }
 
 export async function replaceDocument(ctx: AppContext, scope: Scope, id: string, file: UploadedFile) {
-  validatePdf(file);
-  const existing = await ctx.prisma.knowledgeDocument.findFirst({ where: { id, organisationId: scope.organisationId }, select: { id: true, storageKey: true, checksum: true } });
+  const source = validateUpload(file);
+  const kind = FILE_KINDS[source];
+  const existing = await ctx.prisma.knowledgeDocument.findFirst({ where: { id, organisationId: scope.organisationId }, select: { id: true, storageKey: true, checksum: true, sourceType: true } });
   if (!existing) throw notFound("Document not found");
+  if (existing.sourceType === "FAQ") throw conflict("WRONG_SOURCE", "This is a FAQ. Change its questions with Edit questions instead of uploading a file");
+  if (existing.sourceType === "WEB") throw conflict("WRONG_SOURCE", "This is a web page. Use Refresh to read it again, or delete it and add another address");
   const checksum = sha256(file.buffer);
   if (checksum === existing.checksum) throw conflict("SAME_FILE", "This is the same file that is already uploaded");
   await assertNotDuplicate(ctx, scope.organisationId, checksum, id);
 
-  const storageKey = `${scope.organisationId}/${randomUUID()}.pdf`;
+  const storageKey = `${scope.organisationId}/${randomUUID()}.${kind.ext}`;
   await ctx.storage.put(storageKey, file.buffer);
   let doc: DocRow;
   try {
@@ -108,7 +135,7 @@ export async function replaceDocument(ctx: AppContext, scope: Scope, id: string,
       const d = await tx.knowledgeDocument.update({
         // version+1 invalidates any job still running for the old file (the worker checks the version before it swaps chunks).
         where: { id },
-        data: { storageKey, checksum, sizeBytes: file.buffer.length, originalFilename: cleanFilename(file.originalname), status: "UPLOADED", errorMessage: null, pageCount: null, version: { increment: 1 } },
+        data: { storageKey, checksum, sizeBytes: file.buffer.length, sourceType: source, mimeType: kind.mime, originalFilename: cleanFilename(file.originalname), status: "UPLOADED", errorMessage: null, pageCount: null, version: { increment: 1 } },
         select: docSelect,
       });
       await writeAudit(tx, { organisationId: scope.organisationId, actorId: scope.userId, action: "document.replaced", targetType: "document", targetId: id, metadata: { version: d.version } });
@@ -120,6 +147,113 @@ export async function replaceDocument(ctx: AppContext, scope: Scope, id: string,
     throw err;
   }
   await ctx.storage.delete(existing.storageKey).catch(() => undefined); // old chunks stay searchable until the new ones replace them
+  await enqueue(ctx, doc.id, doc.version);
+  return view(doc);
+}
+
+// ───────────── Phase 15: web pages and FAQs ─────────────
+
+/** Adds a web page by address. The page is fetched LATER, by the worker (never while the administrator waits, never by this process). */
+export async function createWebDocument(ctx: AppContext, scope: Scope, input: WebPageInput) {
+  let address: string;
+  try { address = normaliseWebUrl(input.url); } catch (e) {
+    if (e instanceof UnsafeUrlError) throw new AppError(400, "INVALID_URL", e.message);
+    throw e;
+  }
+  const checksum = sha256(Buffer.from(`web:${address}`));
+  await assertNotDuplicate(ctx, scope.organisationId, checksum);
+  if ((await ctx.prisma.knowledgeDocument.count({ where: { organisationId: scope.organisationId, sourceType: "WEB" } })) >= MAX_WEB_PAGES) {
+    throw conflict("TOO_MANY_PAGES", `You can add up to ${MAX_WEB_PAGES} web pages. Delete some you no longer need first`);
+  }
+  const url = new URL(address);
+  const title = input.title ?? `${url.hostname}${url.pathname === "/" ? "" : url.pathname}`.slice(0, 200);
+  const storageKey = `${scope.organisationId}/${randomUUID()}.url.txt`; // a note of the address (every document has a stored file); the page itself is fetched, not stored
+  await ctx.storage.put(storageKey, Buffer.from(address));
+  let doc: DocRow;
+  try {
+    doc = await ctx.prisma.$transaction(async (tx) => {
+      const d = await tx.knowledgeDocument.create({
+        data: { organisationId: scope.organisationId, uploadedById: scope.userId, storageKey, checksum, mimeType: "text/html", sizeBytes: address.length, sourceType: "WEB", sourceUrl: address,
+          originalFilename: url.hostname.slice(0, 200), title, category: input.category ?? null },
+        select: docSelect,
+      });
+      await writeAudit(tx, { organisationId: scope.organisationId, actorId: scope.userId, action: "document.web_added", targetType: "document", targetId: d.id, metadata: { host: url.hostname } });
+      return d;
+    });
+  } catch (err) {
+    await ctx.storage.delete(storageKey).catch(() => undefined);
+    if (isUniqueViolation(err)) throw conflict("DUPLICATE_DOCUMENT", "This web page is already in your knowledge base");
+    throw err;
+  }
+  await enqueue(ctx, doc.id, doc.version);
+  return view(doc);
+}
+
+const faqBytes = (items: FaqItem[]) => Buffer.from(JSON.stringify({ items: items.map((i) => ({ question: i.question, answer: i.answer })) }));
+
+export async function createFaq(ctx: AppContext, scope: Scope, input: FaqInput) {
+  const bytes = faqBytes(input.items);
+  const checksum = sha256(bytes);
+  await assertNotDuplicate(ctx, scope.organisationId, checksum);
+  const storageKey = `${scope.organisationId}/${randomUUID()}.faq.json`;
+  await ctx.storage.put(storageKey, bytes);
+  let doc: DocRow;
+  try {
+    doc = await ctx.prisma.$transaction(async (tx) => {
+      const d = await tx.knowledgeDocument.create({
+        data: { organisationId: scope.organisationId, uploadedById: scope.userId, storageKey, checksum, mimeType: "application/json", sizeBytes: bytes.length, sourceType: "FAQ",
+          originalFilename: "FAQ", title: input.title, category: input.category ?? null },
+        select: docSelect,
+      });
+      await writeAudit(tx, { organisationId: scope.organisationId, actorId: scope.userId, action: "document.faq_created", targetType: "document", targetId: d.id, metadata: { questions: input.items.length } });
+      return d;
+    });
+  } catch (err) {
+    await ctx.storage.delete(storageKey).catch(() => undefined);
+    if (isUniqueViolation(err)) throw conflict("DUPLICATE_DOCUMENT", "A FAQ with exactly these questions already exists");
+    throw err;
+  }
+  await enqueue(ctx, doc.id, doc.version);
+  return view(doc);
+}
+
+async function faqDocument(ctx: AppContext, scope: Scope, id: string) {
+  const d = await ctx.prisma.knowledgeDocument.findFirst({ where: { id, organisationId: scope.organisationId }, select: { id: true, storageKey: true, checksum: true, sourceType: true } });
+  if (!d) throw notFound("Document not found");
+  if (d.sourceType !== "FAQ") throw conflict("WRONG_SOURCE", "This document is not a FAQ");
+  return d;
+}
+
+export async function getFaqItems(ctx: AppContext, scope: Scope, id: string): Promise<{ items: FaqItem[] }> {
+  const d = await faqDocument(ctx, scope, id);
+  try { return { items: faqItemsSchema.parse(JSON.parse((await ctx.storage.get(d.storageKey)).toString("utf8"))).items }; }
+  catch { throw new AppError(500, "FAQ_UNREADABLE", "The stored questions could not be read"); }
+}
+
+/** Replaces all the questions of a FAQ. Same swap as replacing a file: the old text stays searchable until the new text is ready. */
+export async function replaceFaqItems(ctx: AppContext, scope: Scope, id: string, items: FaqItem[]) {
+  const existing = await faqDocument(ctx, scope, id);
+  const bytes = faqBytes(items);
+  const checksum = sha256(bytes);
+  if (checksum === existing.checksum) throw conflict("SAME_FILE", "These questions are the same as the ones already saved");
+  await assertNotDuplicate(ctx, scope.organisationId, checksum, id);
+  const storageKey = `${scope.organisationId}/${randomUUID()}.faq.json`;
+  await ctx.storage.put(storageKey, bytes);
+  let doc: DocRow;
+  try {
+    doc = await ctx.prisma.$transaction(async (tx) => {
+      const d = await tx.knowledgeDocument.update({
+        where: { id }, data: { storageKey, checksum, sizeBytes: bytes.length, status: "UPLOADED", errorMessage: null, pageCount: null, version: { increment: 1 } }, select: docSelect,
+      });
+      await writeAudit(tx, { organisationId: scope.organisationId, actorId: scope.userId, action: "document.faq_updated", targetType: "document", targetId: id, metadata: { questions: items.length, version: d.version } });
+      return d;
+    });
+  } catch (err) {
+    await ctx.storage.delete(storageKey).catch(() => undefined);
+    if (isUniqueViolation(err)) throw conflict("DUPLICATE_DOCUMENT", "A FAQ with exactly these questions already exists");
+    throw err;
+  }
+  await ctx.storage.delete(existing.storageKey).catch(() => undefined);
   await enqueue(ctx, doc.id, doc.version);
   return view(doc);
 }

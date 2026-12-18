@@ -43,8 +43,9 @@ export function orgRouter(ctx: AppContext): Router {
 
   router.post("/org/invitations", admin, validateBody(inviteMemberSchema), async (req, res) => {
     const inv = await invitations.createInvitation(ctx, orgScope(req), req.body.email, req.body.role);
-    const { token, ...safe } = inv;
-    res.status(201).json({ invitation: safe, ...(ctx.config.exposeDevTokens ? { devToken: token } : {}) });
+    const { token, emailed, ...safe } = inv;
+    // The admin gets the link to pass on only when we could not email it (email off or failed), or in tests/dev (EXPOSE_DEV_TOKENS).
+    res.status(201).json({ invitation: safe, emailed, ...(!emailed || ctx.config.exposeDevTokens ? { devToken: token } : {}) });
   });
   router.get("/org/invitations", admin, async (req, res) => {
     res.json({ invitations: await invitations.listPendingInvitations(ctx, orgScope(req).organisationId) });

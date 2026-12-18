@@ -1,5 +1,6 @@
 import { chromium } from "playwright-core";
 import fs from "node:fs";
+import { strToU8, zipSync } from "fflate";
 import { makeBlankPdf, makePdf } from "@supportflow/integrations/testing";
 
 const BASE = "http://127.0.0.1:3100";
@@ -12,7 +13,7 @@ const results = [], problems = [];
 const run = Date.now().toString(36);
 async function step(name, fn) {
   try { await fn(); results.push(["PASS", name]); console.log("PASS", name); }
-  catch (e) { results.push(["FAIL", name]); console.log("FAIL", name, "->", String(e.message).split("\n")[0]); }
+  catch (e) { results.push(["FAIL", name]); console.log("FAIL", name, "->", String(e.message).split("\n").slice(0, 4).join(" | ")); }
 }
 async function newUser(label) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -24,17 +25,34 @@ async function newUser(label) {
     const path = new URL(r.url()).pathname, s = r.status();
     if (s >= 500) problems.push(`[${label}] ${s} ${path}`);
     // 4xx are only acceptable where a step provokes them on purpose:
-    const expected = [[401, /^\/api\/auth\/login$/], [403, /^\/api\/(org\/members|dashboard\/admin|knowledge\/documents|analytics\/overview)$/], [404, /^\/api\/tickets\/[0-9a-f-]{36}$/], [415, /^\/api\/knowledge\/documents$/], [409, /^\/api\/knowledge\/documents$/]];
+    const expected = [[401, /^\/api\/auth\/login$/], [403, /^\/api\/(org\/members|dashboard\/admin|knowledge\/documents|analytics\/overview|analytics\/gaps)$/], [404, /^\/api\/tickets\/[0-9a-f-]{36}$/], [415, /^\/api\/knowledge\/documents$/], [409, /^\/api\/knowledge\/documents$/], [400, /^\/api\/knowledge\/web$/]];
     if (s >= 400 && !expected.some(([c, re]) => c === s && re.test(path))) problems.push(`[${label}] unexpected ${s} ${path}`);
   });
   return { ctx, page };
 }
+// Ports of the two stand-in "customer websites" (other projects on this machine may use 3200): E2E_SITE_PORT and E2E_SITE_PORT + 1.
+const SITE_A = Number(process.env.E2E_SITE_PORT ?? 3200), SITE_B = SITE_A + 1;
 const SHOTS = process.env.E2E_SHOTS ?? "e2e/shots"; fs.mkdirSync(SHOTS, { recursive: true });
 const shot = (page, name) => page.screenshot({ path: `${SHOTS}/${name}.png`, fullPage: true });
 
 const admin = await newUser("admin"), cust = await newUser("customer"), agent = await newUser("agent");
 let portalUrl, inviteUrl, ticketUrl;
 const PW = "correct-horse-battery";
+
+// Email: the stack sends through a local SMTP sink that saves each message as a file (scripts/mail-sink.mjs). The stack runs WITHOUT
+// EXPOSE_DEV_TOKENS, so every link below can only come from an email, exactly like a real server.
+const MAILDIR = process.env.E2E_MAIL_DIR ?? "/tmp/supportflow-e2e/mail";
+const mails = () => (fs.existsSync(MAILDIR) ? fs.readdirSync(MAILDIR).sort().map(f => JSON.parse(fs.readFileSync(`${MAILDIR}/${f}`, "utf8"))) : []);
+async function mailTo(address, subject, ms = 15000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const m = mails().filter(x => x.to.includes(address) && subject.test(x.subject)).pop();
+    if (m) return m;
+    await new Promise(r => setTimeout(r, 200));
+  }
+  throw new Error(`no email to ${address} matching ${subject}`);
+}
+const linkIn = (m, path) => { const r = new RegExp(`http://127\\.0\\.0\\.1:3100${path}\\?token=[A-Za-z0-9_-]+`).exec(m.text); if (!r) throw new Error(`no ${path} link in the email`); return r[0]; };
 
 await step("admin registers a company and lands on the dashboard", async () => {
   const p = admin.page;
@@ -56,12 +74,16 @@ await step("settings shows the customer portal link", async () => {
   if (!portalUrl.includes("/portal/acme-")) throw new Error("bad portal link " + portalUrl);
 });
 
-await step("admin invites an agent and gets a one-time link", async () => {
+await step("admin invites an agent: the page says it was emailed (no link shown), and the invitation arrives by email", async () => {
   const p = admin.page;
   await p.goto(`${BASE}/app/team`);
   await p.getByLabel("Email").fill(`agent-${run}@example.com`);
   await p.getByRole("button", { name: "Create invitation" }).click();
-  inviteUrl = await p.getByLabel("Invitation link").inputValue();
+  await p.getByText(`Invitation emailed to agent-${run}@example.com`).waitFor();
+  if (await p.getByLabel("Invitation link").count()) throw new Error("the page handed the admin a link although the email was sent");
+  const m = await mailTo(`agent-${run}@example.com`, /invited to Acme/);
+  inviteUrl = linkIn(m, "/accept-invitation");
+  if (!/Acme/.test(m.text) || !/Alice Admin/.test(m.text)) throw new Error("email lacks the company or inviter name");
   await p.getByText("Pending invitations").waitFor();
   await shot(p, "02-admin-team");
 });
@@ -130,6 +152,15 @@ await step("agent leaves an internal note and a public reply, then waits on the 
   await shot(p, "06-agent-ticket");
 });
 
+await step("EMAIL: the customer is emailed the public reply (link to the ticket, opt-out address), and the internal note is in no email", async () => {
+  const m = await mailTo(`carol-${run}@example.com`, /new reply from Acme/);
+  if (!m.text.includes("last 4 digits of the card")) throw new Error("reply text missing from the email");
+  if (!m.text.includes("http://127.0.0.1:3100/app/tickets/")) throw new Error("no ticket link");
+  if (!m.text.includes("http://127.0.0.1:3100/app/notifications")) throw new Error("no way to turn emails off");
+  if (mails().some(x => /duplicate charges|Stripe/.test(`${x.text}${x.html}`))) throw new Error("INTERNAL NOTE leaked into an email");
+  if (mails().filter(x => x.to.includes(`agent-${run}@example.com`) && /new reply/.test(x.subject)).length) throw new Error("staff were emailed about a ticket");
+});
+
 await step("customer sees the public reply but NOT the internal note, and is told we're waiting on them", async () => {
   const p = cust.page;
   await p.reload();
@@ -195,11 +226,11 @@ const rowOf = (p, title) => p.getByRole("listitem").filter({ has: p.getByRole("h
 await step("admin uploads a PDF and watches it go from queued/processing to Ready by itself", async () => {
   const p = admin.page;
   await p.goto(`${BASE}/app/knowledge`);
-  await p.getByRole("heading", { name: "Knowledge base" }).waitFor();
-  await p.getByLabel(/PDF file/).setInputFiles(refundPdf); // the SAME bytes are re-used below to test duplicate detection
+  await p.getByRole("heading", { name: "Knowledge base", exact: true }).waitFor();
+  await p.getByLabel(/^File\b/).setInputFiles(refundPdf); // the SAME bytes are re-used below to test duplicate detection
   await p.getByLabel(/^Title/).fill("Refund Policy");
   await p.getByLabel(/^Category/).fill("Billing");
-  await p.getByRole("button", { name: "Upload" }).click();
+  await p.getByRole("button", { name: "Upload", exact: true }).click();
   await p.getByText("Uploaded “Refund Policy”").waitFor();
   const row = rowOf(p, "Refund Policy");
   await row.getByText("Ready", { exact: true }).waitFor({ timeout: 30000 }); // no reload: the page polls
@@ -220,29 +251,29 @@ await step("search finds text INSIDE a document, and says so when nothing matche
 
 await step("a text file pretending to be a PDF is rejected with a clear message", async () => {
   const p = admin.page;
-  await p.getByLabel(/PDF file/).setInputFiles({ name: "fake.pdf", mimeType: "application/pdf", buffer: Buffer.from("just some text, definitely not a PDF") });
-  await p.getByRole("button", { name: "Upload" }).click();
+  await p.getByLabel(/^File\b/).setInputFiles({ name: "fake.pdf", mimeType: "application/pdf", buffer: Buffer.from("just some text, definitely not a PDF") });
+  await p.getByRole("button", { name: "Upload", exact: true }).click();
   await p.getByRole("alert").filter({ hasText: "does not look like a PDF" }).waitFor();
 });
 
-await step("a non-PDF extension is stopped in the browser before uploading", async () => {
+await step("an unsupported extension is stopped in the browser before uploading", async () => {
   const p = admin.page;
-  await p.getByLabel(/PDF file/).setInputFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("hi") });
-  await p.getByRole("button", { name: "Upload" }).click();
-  await p.getByRole("alert").filter({ hasText: "Only PDF files are supported" }).waitFor();
+  await p.getByLabel(/^File\b/).setInputFiles({ name: "notes.xlsx", mimeType: "application/octet-stream", buffer: Buffer.from("hi") });
+  await p.getByRole("button", { name: "Upload", exact: true }).click();
+  await p.getByRole("alert").filter({ hasText: "Supported files are PDF, Word" }).waitFor();
 });
 
 await step("uploading the exact same file again is refused as a duplicate", async () => {
   const p = admin.page;
-  await p.getByLabel(/PDF file/).setInputFiles({ ...refundPdf, name: "copy-with-another-name.pdf" }); // same bytes, different filename
-  await p.getByRole("button", { name: "Upload" }).click();
+  await p.getByLabel(/^File\b/).setInputFiles({ ...refundPdf, name: "copy-with-another-name.pdf" }); // same bytes, different filename
+  await p.getByRole("button", { name: "Upload", exact: true }).click();
   await p.getByRole("alert").filter({ hasText: "already in your knowledge base" }).waitFor();
 });
 
 await step("a scanned (no-text) PDF ends Failed with an explanation and a Retry button", async () => {
   const p = admin.page;
-  await p.getByLabel(/PDF file/).setInputFiles({ name: "scanned.pdf", mimeType: "application/pdf", buffer: await makeBlankPdf(2) });
-  await p.getByRole("button", { name: "Upload" }).click();
+  await p.getByLabel(/^File\b/).setInputFiles({ name: "scanned.pdf", mimeType: "application/pdf", buffer: await makeBlankPdf(2) });
+  await p.getByRole("button", { name: "Upload", exact: true }).click();
   const row = rowOf(p, "scanned");
   await row.getByText("Failed", { exact: true }).waitFor({ timeout: 30000 });
   await row.getByText(/scanned or image-only PDF/).waitFor();
@@ -264,6 +295,86 @@ await step("replacing a file creates version 2 and it is processed again", async
   await p.getByLabel("Search documents").fill("");
 });
 
+
+// ---------------- More knowledge sources (Phase 15): Word, FAQ, web pages ----------------
+const wordFile = (name, paragraphs) => ({ name, mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", buffer: Buffer.from(zipSync({
+  "[Content_Types].xml": strToU8('<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>'),
+  "word/document.xml": strToU8(`<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${paragraphs.map(([text, style]) => `<w:p><w:pPr>${style ? `<w:pStyle w:val="${style}"/>` : ""}</w:pPr><w:r><w:t>${text}</w:t></w:r></w:p>`).join("")}</w:body></w:document>`),
+})) });
+
+await step("admin uploads a Word file: it is read, shows as Word with no page count, and a text file works too", async () => {
+  const p = admin.page;
+  await p.goto(`${BASE}/app/knowledge`);
+  await p.getByLabel(/^File\b/).setInputFiles(wordFile("loyalty.docx", [["Loyalty programme", "Heading1"], ["Members earn three points for every euro spent. Five hundred points can be exchanged for a ten euro voucher at checkout."]]));
+  await p.getByLabel(/^Title/).fill("Loyalty Programme");
+  await p.getByRole("button", { name: "Upload", exact: true }).click();
+  const row = rowOf(p, "Loyalty Programme");
+  await row.getByText("Ready", { exact: true }).waitFor({ timeout: 30000 });
+  await row.getByText(/^Word · loyalty\.docx/).waitFor();
+  await row.getByText("1 searchable section").waitFor();
+  if (await row.getByText(/\d+ pages?\b/).count()) throw new Error("a Word file must not show a page count");
+  await p.getByLabel(/^File\b/).setInputFiles({ name: "hours.md", mimeType: "text/markdown", buffer: Buffer.from("# Opening hours\n\nThe service desk is open from nine to five on weekdays and closed on public holidays.") });
+  await p.getByRole("button", { name: "Upload", exact: true }).click();
+  const txt = rowOf(p, "hours");
+  await txt.getByText("Ready", { exact: true }).waitFor({ timeout: 30000 });
+  await txt.getByText(/^Text · hours\.md/).waitFor();
+  await shot(p, "11b-knowledge-word");
+});
+
+await step("a damaged Word file ends Failed with an explanation; the old .doc format is stopped in the browser", async () => {
+  const p = admin.page;
+  await p.getByLabel(/^File\b/).setInputFiles({ name: "broken.docx", mimeType: "application/octet-stream", buffer: Buffer.concat([Buffer.from("PK\u0003\u0004"), Buffer.from("this is not really a word document at all")]) });
+  await p.getByRole("button", { name: "Upload", exact: true }).click();
+  const row = rowOf(p, "broken");
+  await row.getByText("Failed", { exact: true }).waitFor({ timeout: 30000 });
+  await row.getByText(/could not be read as a Word/).waitFor();
+  await p.getByLabel(/^File\b/).setInputFiles({ name: "old.doc", mimeType: "application/msword", buffer: Buffer.from("x") });
+  await p.getByRole("button", { name: "Upload", exact: true }).click();
+  await p.getByRole("alert").filter({ hasText: "Save the file as .docx" }).waitFor();
+});
+
+await step("admin writes a FAQ (typed, then pasted), saves it, edits it, and the questions come back", async () => {
+  const p = admin.page;
+  await p.getByRole("button", { name: "Write a FAQ" }).click();
+  await p.getByLabel("Title", { exact: true }).fill("Hotline FAQ");
+  await p.getByLabel("Question 1", { exact: true }).fill("What does error code HX-3302 mean?");
+  await p.getByLabel("Answer 1", { exact: true }).fill("HX-3302 means the water pump needs descaling. Run the descale cycle and restart the machine.");
+  await p.getByRole("button", { name: "Paste several at once" }).click();
+  await p.getByLabel("Paste questions and answers").fill("Q: How long is the machine warranty on parts?\nA: Replacement parts are covered for ninety days.\n\nthis line is not a valid entry");
+  await p.getByRole("button", { name: "Add these" }).click();
+  await p.getByRole("alert").filter({ hasText: /Entry 2/ }).waitFor(); // a bad entry is reported, never dropped silently
+  await p.getByLabel("Paste questions and answers").fill("Q: How long is the machine warranty on parts?\nA: Replacement parts are covered for ninety days.");
+  await p.getByRole("button", { name: "Add these" }).click();
+  await p.getByLabel("Question 2", { exact: true }).waitFor();
+  await p.getByRole("button", { name: "Save FAQ" }).click();
+  await p.getByText(/Saved “Hotline FAQ” with 2 questions/).waitFor();
+  const row = rowOf(p, "Hotline FAQ");
+  await row.getByText("Ready", { exact: true }).waitFor({ timeout: 30000 });
+  await row.getByText(/^FAQ · /).waitFor();
+  await row.getByText("2 questions").waitFor();
+  await row.getByRole("button", { name: "Edit questions" }).click();
+  await row.getByLabel("Question 1", { exact: true }).waitFor();
+  if ((await row.getByLabel("Question 1", { exact: true }).inputValue()) !== "What does error code HX-3302 mean?") throw new Error("the saved question did not load");
+  await row.getByLabel("Answer 2", { exact: true }).fill("Replacement parts are covered for ninety days, and the machine itself for two years.");
+  await row.getByRole("button", { name: "Save questions" }).click();
+  await row.getByText(/version 2/).waitFor();
+  await row.getByText("Ready", { exact: true }).waitFor({ timeout: 30000 });
+  await shot(p, "11c-knowledge-faq");
+});
+
+await step("a web page address that points inside the server's own network is refused with an explanation, and nothing is added", async () => {
+  const p = admin.page;
+  const before = await p.evaluate(async () => (await (await fetch("/api/knowledge/documents")).json()).total);
+  await p.getByRole("button", { name: "Add a web page" }).click();
+  for (const url of ["http://127.0.0.1/api/health", "http://169.254.169.254/latest/meta-data/", "http://localhost/"]) {
+    await p.getByLabel("Page address").fill(url);
+    await p.getByRole("button", { name: "Add page" }).click();
+    await p.getByRole("alert").filter({ hasText: "private or internal network" }).waitFor();
+  }
+  const after = await p.evaluate(async () => (await (await fetch("/api/knowledge/documents")).json()).total);
+  if (after !== before) throw new Error("a refused address was added anyway");
+  await p.getByRole("button", { name: "Upload a file" }).click();
+});
 
 // ---------------- AI assistant (Phase 5) ----------------
 // NOTE: written against REAL Gemini on a disposable stack (docs/deployment.md). With the offline stand-ins the keyword tool rules
@@ -424,6 +535,29 @@ await step("a different customer starts with a clean slate (no access to the fir
   await other.ctx.close();
 });
 
+await step("a customer asks about the Word file and the FAQ: answers are sourced from them, with no made-up page number", async () => {
+  const other = await newUser("customer-p15");
+  const p = other.page;
+  await p.goto(portalUrl);
+  await p.getByRole("tab", { name: "Create account" }).click();
+  await p.getByLabel("Your name").fill("Piper");
+  await p.getByLabel("Email").fill(`piper-${run}@example.com`);
+  await p.getByLabel("Password").fill(PW);
+  await p.getByRole("button", { name: "Create account" }).click();
+  await p.waitForURL(`${BASE}/app/assistant`);
+  await p.getByText("How can I help?").waitFor();
+  await ask(p, "How many points do I earn per euro in the loyalty programme?");
+  await p.getByText("Sources", { exact: true }).waitFor({ timeout: 30000 });
+  const word = p.getByText(/Loyalty Programme/);
+  await word.first().waitFor();
+  if (await p.getByText(/Loyalty Programme · page/).count()) throw new Error("a Word source must not claim a page number");
+  await ask(p, "What does error code HX-3302 mean?");
+  await p.getByText(/Hotline FAQ/).first().waitFor({ timeout: 30000 });
+  await p.getByText(/descal/i).first().waitFor();
+  await shot(p, "13b-assistant-new-sources");
+  await other.ctx.close();
+});
+
 await step("SECURITY: an agent cannot open the Knowledge page, and the API refuses them too", async () => {
   const p = agent.page;
   await p.goto(`${BASE}/app/knowledge`);
@@ -527,7 +661,7 @@ await step("SECURITY: analytics are administrator-only (customers and agents are
     const p = who.page;
     await p.goto(`${BASE}/app/analytics`);
     await p.waitForURL(/\/app(\/assistant)?$/);
-    if ((await p.evaluate(async () => (await fetch("/api/analytics/overview")).status)) !== 403) throw new Error("API did not refuse");
+    for (const url of ["/api/analytics/overview", "/api/analytics/gaps"]) if ((await p.evaluate(async (u) => (await fetch(u)).status, url)) !== 403) throw new Error(`API did not refuse ${url}`);
   }
 });
 
@@ -611,6 +745,202 @@ await step("XSS: HTML/script in a ticket subject, description, reply and chat qu
 });
 
 
+// ---------------- Knowledge gaps (Phase 11) ----------------
+await step("KNOWLEDGE GAPS: refused questions reach the admin grouped by topic (as plain text); 'Try it now' re-checks one; 'Mark resolved' moves it", async () => {
+  // a second refused question that carries hostile markup: the admin must see it as text
+  const HOSTILE = `<img src=x onerror="window.__xss=7"> Do you sell telescopes for astronomy?`;
+  // wait for a NEW refusal (earlier ones are already on screen), so the signal is saved before the admin looks
+  const refusals = cust.page.getByRole("log").getByText(/couldn.t find (a reliable answer|an answer)/); // a refusal, or a ticket offered after the miss
+  const before = await refusals.count();
+  await ask(cust.page, HOSTILE);
+  for (let i = 0; (await refusals.count()) <= before; i++) { if (i > 60) throw new Error("no refusal for the hostile question"); await cust.page.waitForTimeout(500); }
+
+  const p = admin.page;
+  await p.goto(`${BASE}/app/analytics`);
+  await p.getByRole("navigation", { name: "Analytics sections" }).getByRole("link", { name: "Knowledge gaps" }).click();
+  await p.waitForURL(/\/app\/analytics\/gaps$/);
+  const france = p.getByRole("article").filter({ has: p.getByRole("heading", { name: /capital of France/ }) });
+  await france.waitFor();
+  await france.getByText(/Asked (once|\d+ times)/).waitFor();
+  const hostile = p.getByRole("article").filter({ has: p.getByRole("heading", { name: /telescopes/ }) });
+  await hostile.getByRole("heading", { name: /<img src=x/ }).waitFor(); // the literal text, angle brackets and all
+  const live = await p.evaluate(() => ({ img: document.querySelectorAll("main img[src='x']").length, flag: window.__xss }));
+  if (live.img || live.flag !== undefined) throw new Error(`hostile markup became live on the gaps page: ${JSON.stringify(live)}`);
+
+  await france.getByRole("button", { name: /^Try it now/ }).click();
+  await france.getByText(/Still not answered|Answered now|clarifying question/).waitFor({ timeout: 30000 });
+  if (!(await france.getByText(/Still not answered/).count())) throw new Error("the France question unexpectedly got an answer from the documents");
+  await shot(p, "18b-knowledge-gaps");
+
+  await france.getByRole("button", { name: "Mark resolved" }).click();
+  await france.waitFor({ state: "detached" });
+  await p.getByRole("button", { name: "Resolved", exact: true }).click();
+  await p.getByRole("article").filter({ has: p.getByRole("heading", { name: /capital of France/ }) }).getByRole("button", { name: "Reopen" }).waitFor();
+  const [sw, cw] = await p.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth]);
+  if (sw > cw + 1) throw new Error(`horizontal scroll ${sw} > ${cw}`);
+});
+
+// ---------------- Website chat widget (Phase 12) ----------------
+// The "customer website" is served from localhost:${SITE_A} while the app is on 127.0.0.1:3100: different SITES, so the chat iframe is
+// genuinely cross-site (no cookies reach it). 127.0.0.1:${SITE_B} is a second website that is NOT on the allowed list.
+await step("WEBSITE WIDGET: admin turns it on for one website; a visitor there opens the chat, asks (cross-site, no cookies), gets sourced answers; a refusal points to the portal; the chat remembers them; Esc/close work; phones get a full-screen panel", async () => {
+  const http = await import("node:http");
+  const slug = await admin.page.evaluate(async () => (await (await fetch("/api/org")).json()).slug);
+  // earlier steps deleted every document: the visitor needs something to be answered from
+  await admin.page.goto(`${BASE}/app/knowledge`);
+  await admin.page.getByLabel(/^File\b/).setInputFiles(await pdfFile("warranty-guide.pdf", ["WARRANTY\nAll hardware carries a two year limited warranty covering defects."]));
+  await admin.page.getByLabel(/^Title/).fill("Warranty Guide");
+  await admin.page.getByRole("button", { name: "Upload", exact: true }).click();
+  await admin.page.getByText("Uploaded “Warranty Guide”").waitFor();
+  await rowOf(admin.page, "Warranty Guide").getByText("Ready", { exact: true }).waitFor({ timeout: 30000 });
+
+  const html = (body) => `<!doctype html><html><head><title>Customer website</title></head><body><h1>Customer website</h1>${body}</body></html>`;
+  const script = `<script src="${BASE}/widget.js" data-org="${slug}" async></script>`;
+  const serve = (port, routes) => new Promise((resolve) => {
+    const srv = http.createServer((req, res) => { res.setHeader("content-type", "text/html"); res.end(routes[req.url] ?? routes["/"]); });
+    srv.listen(port, () => resolve(srv));
+  });
+  const sites = [await serve(SITE_A, { "/": html(script) }), await serve(SITE_B, { "/": html(script), "/raw": html(`<iframe id="raw" src="${BASE}/embed/${slug}" width="380" height="600"></iframe>`) })];
+  const visitorCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    // --- admin: validation first, then turn it on
+    const a = admin.page;
+    await a.goto(`${BASE}/app/settings`);
+    await a.getByRole("heading", { name: "Website chat widget" }).waitFor();
+    await a.getByLabel("Show the chat on my website").check();
+    const sitesBox = a.getByLabel("Websites allowed to show it");
+    await sitesBox.fill(`http://localhost:${SITE_A}/page`);
+    await a.getByText(/no page path/).waitFor();
+    if (!(await a.getByRole("button", { name: "Save widget settings" }).isDisabled())) throw new Error("Save should be disabled while a website address is invalid");
+    await sitesBox.fill(`http://localhost:${SITE_A}`);
+    await a.getByLabel("Accent colour").fill("#0f766e");
+    await a.getByRole("button", { name: "Save widget settings" }).click();
+    await a.getByText("Saved. The chat button appears on the listed websites.").waitFor();
+    await a.getByLabel("Widget code").waitFor();
+    if (!(await a.getByLabel("Widget code").inputValue()).includes(`data-org="${slug}"`)) throw new Error("the embed code does not name this company");
+
+    // --- the framing rule, as the browser receives it
+    const embed = await a.request.get(`${BASE}/embed/${slug}`);
+    const csp = embed.headers()["content-security-policy"] ?? "";
+    if (!new RegExp(`frame-ancestors http://localhost:${SITE_A}(;|$)`).test(csp) || embed.headers()["x-frame-options"]) throw new Error(`embed page framing headers wrong: csp=${csp} xfo=${embed.headers()["x-frame-options"]}`);
+    const unknown = await a.request.get(`${BASE}/embed/no-such-company`);
+    if (!/frame-ancestors 'none'/.test(unknown.headers()["content-security-policy"] ?? "")) throw new Error("an unknown company's chat page must not be frameable");
+    const login = await a.request.get(`${BASE}/login`);
+    if (login.headers()["x-frame-options"] !== "DENY" || !/frame-ancestors 'none'/.test(login.headers()["content-security-policy"] ?? "")) throw new Error("normal pages must stay unframeable");
+
+    // --- the visitor on the allowed website
+    const vp = await visitorCtx.newPage();
+    vp.on("console", (m) => { if (m.type() === "error" && !m.text().startsWith("Failed to load resource")) problems.push(`[visitor] console: ${m.text()}`); });
+    vp.on("pageerror", (e) => problems.push(`[visitor] pageerror: ${e.message}`));
+    vp.on("response", (r) => { if (r.status() >= 500) problems.push(`[visitor] ${r.status()} ${r.url()}`); });
+    await vp.goto(`http://localhost:${SITE_A}/`);
+    const openBtn = vp.getByRole("button", { name: "Open chat" });
+    await openBtn.waitFor({ timeout: 15000 });
+    if ((await vp.locator("iframe").count()) !== 0) throw new Error("the chat must not load before the visitor opens it");
+    await openBtn.click();
+    const chat = vp.frameLocator('iframe[title^="Chat with"]');
+    await chat.getByRole("heading", { name: `Acme ${run}` }).waitFor({ timeout: 15000 });
+    await chat.getByText("How can I help?").waitFor();
+    await chat.getByRole("group", { name: "Suggested questions" }).getByRole("button", { name: "What warranty covers hardware defects?" }).click();
+    await chat.getByText("Sources", { exact: true }).waitFor({ timeout: 30000 });
+    await chat.getByLabel("source 1").first().click();
+    await chat.getByText(/two year limited warranty/).last().waitFor();
+    await chat.getByRole("button", { name: "Helpful", exact: true }).last().click();
+    await chat.getByText("Thanks for the feedback.").waitFor();
+    await shot(vp, "19-widget-answer");
+
+    // a refusal: no "send to our team" form for guests, a link to the portal instead; and a ticket request creates nothing
+    const ask2 = async (text) => { await chat.getByLabel("Your question").fill(text); await chat.getByRole("button", { name: "Ask", exact: true }).click(); };
+    await ask2("What is the capital of France?");
+    await chat.getByText(/couldn.t find a reliable answer/).waitFor({ timeout: 30000 });
+    const portal = chat.getByRole("link", { name: "Contact our team" }).first();
+    if ((await portal.getAttribute("href")) !== `/portal/${slug}` || (await portal.getAttribute("target")) !== "_blank") throw new Error("the refusal must link to the support portal in a new tab");
+    await ask2("Please create a ticket for me, my order is broken");
+    await chat.getByText(/Looking through the documentation/).waitFor({ state: "detached", timeout: 40000 });
+    if ((await chat.getByRole("button", { name: "Create request" }).count()) + (await chat.getByRole("button", { name: /connect me with a person/ }).count()) !== 0) throw new Error("a website visitor must never get a ticket confirmation card");
+    await shot(vp, "19b-widget-refusal");
+
+    // cross-site: the chat works with NO session cookie; the guest token lives in the iframe's own storage
+    const cookies = await visitorCtx.cookies(BASE);
+    if (cookies.some((c) => c.name === "sf_session")) throw new Error("a guest must not receive a session cookie");
+    const frame = vp.frames().find((f) => f.url().startsWith(`${BASE}/embed/`));
+    const keys = await frame.evaluate(() => Object.keys(localStorage));
+    if (!keys.includes(`sf_guest_${slug}`)) throw new Error(`guest token not stored in the chat iframe (keys: ${keys})`);
+    const token = await frame.evaluate((k) => JSON.parse(localStorage.getItem(k)).token, `sf_guest_${slug}`);
+
+    // remembers the visitor after a reload
+    await vp.reload();
+    await vp.getByRole("button", { name: "Open chat" }).click();
+    await vp.frameLocator('iframe[title^="Chat with"]').getByText("What is the capital of France?").first().waitFor({ timeout: 15000 });
+
+    // close from inside, Esc from the page, and the button reflects the state
+    await vp.frameLocator('iframe[title^="Chat with"]').getByRole("button", { name: "Close chat" }).click();
+    await vp.getByRole("button", { name: "Open chat" }).waitFor();
+    await vp.getByRole("button", { name: "Open chat" }).click();
+    await vp.getByRole("button", { name: "Close chat" }).waitFor();
+    await vp.keyboard.press("Escape");
+    await vp.getByRole("button", { name: "Open chat" }).waitFor();
+
+    // phones: the panel fills the screen
+    await vp.setViewportSize({ width: 375, height: 700 });
+    await vp.getByRole("button", { name: "Open chat" }).click();
+    await vp.locator("iframe").waitFor();
+    const box = await vp.locator("iframe").boundingBox();
+    if (!box || box.width < 370 || box.height < 690) throw new Error(`the panel should fill a 375x700 phone, got ${JSON.stringify(box)}`);
+    await shot(vp, "19c-widget-phone");
+
+    // --- the built-in demo page works as a stand-in website once this dashboard's own address is on the list (an admin testing it
+    //     in the same browser still acts as a guest there: the bearer token beats the admin's cookie)
+    await a.goto(`${BASE}/app/settings`);
+    await a.getByLabel("Websites allowed to show it").fill(`http://localhost:${SITE_A}\n${BASE}`);
+    await a.getByRole("button", { name: "Save widget settings" }).click();
+    await a.getByText("Saved. The chat button appears on the listed websites.").waitFor();
+    if ((await a.getByRole("link", { name: "demo page" }).getAttribute("href")) !== `/widget-demo/${slug}`) throw new Error("Settings should link to the demo page");
+    await a.goto(`${BASE}/widget-demo/${slug}`);
+    await a.getByRole("button", { name: "Open chat" }).click();
+    await a.frameLocator('iframe[title^="Chat with"]').getByText("How can I help?").waitFor({ timeout: 15000 });
+    await shot(a, "19d-widget-demo-page");
+    if (await a.getByText("Your company website").count() === 0) throw new Error("demo page did not render");
+
+    // --- a website that is NOT on the list gets no button, and the browser refuses to frame the chat there
+    const blockedCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    try {
+      const bp = await blockedCtx.newPage();
+      await bp.goto(`http://127.0.0.1:${SITE_B}/`);
+      await bp.waitForTimeout(2500);
+      if ((await bp.getByRole("button", { name: "Open chat" }).count()) !== 0) throw new Error("a website that is not on the list must get no chat button");
+      await bp.goto(`http://127.0.0.1:${SITE_B}/raw`); // someone embeds the chat page by hand, bypassing the loader
+      await bp.waitForTimeout(3000);
+      if (bp.frames().some((f) => f.url().startsWith(`${BASE}/embed/`))) throw new Error("the browser showed the chat inside a website that is not allowed to frame it");
+    } finally { await blockedCtx.close(); }
+
+    // --- the admin sees it: usage today and the website-chat count; then switching it off stops everything at once
+    await a.goto(`${BASE}/app/settings`);
+    await a.getByText(/Used today: [1-9]\d* of 200/).waitFor();
+    await a.goto(`${BASE}/app/analytics`);
+    await a.getByText(/\d+ from the website chat/).waitFor();
+    await a.goto(`${BASE}/app/settings`);
+    await a.getByLabel("Show the chat on my website").uncheck();
+    await a.getByRole("button", { name: "Save widget settings" }).click();
+    await a.getByText("Saved. The chat button is switched off.").waitFor();
+    const dead = await a.request.post(`${BASE}/api/assistant/messages`, { headers: { authorization: `Bearer ${token}`, origin: BASE }, data: { text: "are you still there?" } });
+    const deadBody = await dead.json();
+    if (dead.status() !== 403 || deadBody.error?.code !== "WIDGET_UNAVAILABLE") throw new Error(`a guest session must stop working when the widget is off: ${dead.status()} ${JSON.stringify(deadBody)}`);
+    await vp.setViewportSize({ width: 1280, height: 800 });
+    // the loader's config is cached for up to 15 s (HTTP cache + server cache): the button must be gone shortly after that
+    let gone = false;
+    for (let i = 0; i < 12 && !gone; i++) {
+      await vp.goto(`http://localhost:${SITE_A}/`);
+      await vp.waitForTimeout(1500);
+      gone = (await vp.getByRole("button", { name: /chat/i }).count()) === 0;
+    }
+    if (!gone) throw new Error("the chat button should be gone within ~20 s of switching the widget off");
+  } finally {
+    await visitorCtx.close();
+    await Promise.all(sites.map((srv) => new Promise((r) => srv.close(r))));
+  }
+});
+
 await step("SECURITY: pages carry the baseline security headers (nosniff, no framing, strict referrer, no powerful features)", async () => {
   for (const url of [`${BASE}/login`, `${BASE}/`]) {
     const res = await admin.page.request.get(url);
@@ -643,6 +973,60 @@ await step("wrong password shows a readable error", async () => {
   await shot(p, "10-login-error");
 });
 
+await step("EMAIL: a customer can switch the reply emails off and on again, and the choice survives a reload", async () => {
+  const { page: p } = await newUser("prefs");
+  await p.goto(`${BASE}/login`);
+  await p.getByLabel("Email").fill(`carol-${run}@example.com`);
+  await p.getByLabel("Password").fill(PW);
+  await p.getByRole("button", { name: "Sign in" }).click();
+  await p.waitForURL(`${BASE}/app/assistant`);
+  await p.goto(`${BASE}/app/notifications`);
+  const box = p.getByLabel(/Email me when support replies/);
+  await box.waitFor();
+  if (!(await box.isChecked())) throw new Error("should start on");
+  const saved = () => p.waitForResponse(r => r.url().includes("/api/auth/me") && r.request().method() === "PATCH" && r.status() === 204);
+  await Promise.all([saved(), box.uncheck()]);
+  await p.reload();
+  await p.getByLabel(/Email me when support replies/).waitFor();
+  if (await p.getByLabel(/Email me when support replies/).isChecked()) throw new Error("the choice was not saved");
+  await Promise.all([saved(), p.getByLabel(/Email me when support replies/).check()]);
+  await p.reload();
+  await p.getByLabel(/Email me when support replies/).waitFor();
+  if (!(await p.getByLabel(/Email me when support replies/).isChecked())) throw new Error("turning it back on was not saved");
+  // staff never see this switch
+  await agent.page.goto(`${BASE}/app/notifications`);
+  await agent.page.getByRole("heading", { name: "Notifications" }).waitFor();
+  if (await agent.page.getByLabel(/Email me when support replies/).count()) throw new Error("staff were shown the customer email switch");
+});
+
+await step("EMAIL: forgot password end to end: the link arrives by email, sets a new password, the old one stops working", async () => {
+  const { page: p } = await newUser("reset");
+  const email = `carol-${run}@example.com`, NEWPW = "a-brand-new-password-9";
+  await p.goto(`${BASE}/forgot-password`);
+  await p.getByLabel("Email").fill(email);
+  await p.getByRole("button", { name: "Send reset link" }).click();
+  await p.getByText(/reset link is on its way/).waitFor();
+  if (await p.getByText(/open your reset link/).count()) throw new Error("the page exposed the reset token");
+  const m = await mailTo(email, /Reset your SupportFlow password/);
+  await p.goto(linkIn(m, "/reset-password"));
+  await p.getByLabel("New password").fill(NEWPW);
+  await p.getByRole("button", { name: "Set new password" }).click();
+  await p.getByText("Password updated").waitFor();
+  await p.goto(`${BASE}/login`);
+  await p.getByLabel("Email").fill(email);
+  await p.getByLabel("Password").fill(NEWPW);
+  await p.getByRole("button", { name: "Sign in" }).click();
+  await p.waitForURL(`${BASE}/app/assistant`);
+  const before = mails().length;
+  const q = await newUser("unknown");
+  await q.page.goto(`${BASE}/forgot-password`);
+  await q.page.getByLabel("Email").fill(`nobody-${run}@example.com`);
+  await q.page.getByRole("button", { name: "Send reset link" }).click();
+  await q.page.getByText(/reset link is on its way/).waitFor(); // same message for an unknown address
+  await q.page.waitForTimeout(1200);
+  if (mails().length !== before) throw new Error("an email was sent to an address with no account");
+});
+
 // ---- mobile layout check (375px): no horizontal scroll on key pages
 const mob = await browser.newContext({ viewport: { width: 375, height: 800 } });
 const mp = await mob.newPage();
@@ -651,7 +1035,7 @@ await mp.getByLabel("Email").fill(`alice-${run}@example.com`);
 await mp.getByLabel("Password").fill(PW);
 await mp.getByRole("button", { name: "Sign in" }).click();
 await mp.waitForURL(`${BASE}/app`);
-for (const [name, path] of [["dashboard", "/app"], ["tickets", "/app/tickets"], ["ticket", new URL(ticketUrl).pathname], ["team", "/app/team"]]) {
+for (const [name, path] of [["dashboard", "/app"], ["tickets", "/app/tickets"], ["ticket", new URL(ticketUrl).pathname], ["team", "/app/team"], ["knowledge gaps", "/app/analytics/gaps"], ["settings (widget card)", "/app/settings"]]) {
   await step(`mobile 375px: ${name} has no horizontal scroll`, async () => {
     await mp.goto(BASE + path);
     await mp.waitForTimeout(900);

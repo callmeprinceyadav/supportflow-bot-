@@ -8,6 +8,9 @@ import { PageHeader, Stat } from "@/components/page-header";
 import type { AnalyticsOverview } from "@/lib/types";
 import { useFetch } from "@/lib/use-fetch";
 import { label } from "@/lib/utils";
+import { REASONS } from "@/lib/reasons";
+import { AnalyticsTabs } from "@/components/analytics-tabs";
+import Link from "next/link";
 
 const pct = (r: number | null) => (r === null ? "–" : `${Math.round(r * 100)}%`);
 const num = (n: number) => n.toLocaleString("en");
@@ -19,11 +22,6 @@ function duration(min: number | null): string {
   const h = min / 60;
   return h < 36 ? `${h.toFixed(1)} h` : `${(h / 24).toFixed(1)} days`;
 }
-const REASONS: Record<string, string> = {
-  no_relevant_documents: "Nothing relevant in the documents", low_relevance: "Documents only loosely related", model_declined: "Documents found, but not enough to answer",
-  no_knowledge_base: "No documents uploaded", knowledge_base_needs_reindex: "Documents need reprocessing", invalid_citation: "Answer cited a source that does not exist",
-  no_citations: "Answer had no citation", unsupported_figures: "Answer contained a number not in the documents", invalid_model_output: "Unusable model output", provider_blocked: "Blocked by the AI provider",
-};
 
 function DayChart({ data, title, color }: { data: { date: string; count: number }[]; title: string; color: string }) {
   const total = data.reduce((n, d) => n + d.count, 0);
@@ -50,6 +48,7 @@ export function AnalyticsView() {
     <>
       <PageHeader title="Analytics" description="Real figures from your tickets, assistant conversations and AI usage. Nothing here is estimated unless it says so."
         actions={<div><label htmlFor="range" className="sr-only">Date range</label><Select id="range" value={days} onChange={(e) => setDays(Number(e.target.value) as 7 | 30 | 90)} className="w-40"><option value={7}>Last 7 days</option><option value={30}>Last 30 days</option><option value={90}>Last 90 days</option></Select></div>} />
+      <AnalyticsTabs />
       {loading && !data ? <Loading /> : error || !data ? <Alert>{error ?? "Could not load analytics"}</Alert> : (() => {
         const { tickets: t, assistant: a, usage: u } = data;
         return (
@@ -68,7 +67,7 @@ export function AnalyticsView() {
             <section aria-labelledby="h-assistant" className="space-y-3">
               <h2 id="h-assistant" className="text-lg font-semibold">Assistant</h2>
               <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
-                <Stat label="Questions asked" value={num(a.questions)} hint={a.byKind.GREETING ? `+ ${plural(a.byKind.GREETING, "greeting")}` : undefined} />
+                <Stat label="Questions asked" value={num(a.questions)} hint={[a.widgetQuestions ? `${num(a.widgetQuestions)} from the website chat` : "", a.byKind.GREETING ? `+ ${plural(a.byKind.GREETING, "greeting")}` : ""].filter(Boolean).join(" · ") || undefined} />
                 <Stat label="Rated helpful" value={pct(a.feedback.helpfulRate)} hint={`${a.feedback.helpful} 👍 · ${a.feedback.notHelpful} 👎`} />
                 <Stat label="Answered from documents" value={pct(a.rates.answered)} hint={plural(a.byKind.ANSWER!, "turn")} />
                 <Stat label="Refused (no reliable answer)" value={pct(a.rates.refused)} hint={plural(a.byKind.ABSTAIN!, "turn")} />
@@ -83,7 +82,7 @@ export function AnalyticsView() {
                     {a.unansweredReasons.length === 0 ? <p className="text-sm text-muted-foreground">No unanswered questions in this period.</p> : (
                       <ul className="space-y-1 text-sm">{a.unansweredReasons.map((r) => <li key={r.reason} className="flex justify-between gap-3"><span>{REASONS[r.reason] ?? label(r.reason)}</span><span className="tabular-nums text-muted-foreground">{r.n}</span></li>)}</ul>
                     )}
-                    <p className="mt-3 text-xs text-muted-foreground">Counts only: customers’ questions are not listed here. Many “not enough” answers usually mean a document is missing.</p>
+                    <p className="mt-3 text-xs text-muted-foreground">Many “not enough” answers usually mean a document is missing. <Link href="/app/analytics/gaps" className="font-medium text-primary underline-offset-2 hover:underline">See which questions, grouped by topic →</Link></p>
                   </CardContent>
                 </Card>
               </div>

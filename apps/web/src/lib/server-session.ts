@@ -2,6 +2,7 @@ import "server-only";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { cache } from "react";
+import type { EmbedConfig } from "@supportflow/shared";
 import type { Me } from "./types";
 
 const API = process.env.API_INTERNAL_URL ?? "http://127.0.0.1:4100";
@@ -33,5 +34,15 @@ export async function getPublicOrg(slug: string): Promise<{ name: string; slug: 
     return res.ok ? await res.json() : null;
   } catch {
     return null;
+  }
+}
+
+/** What the website widget may show about an organisation (nothing unless its admin turned the widget on). Failure reads as "off". */
+export async function getEmbedConfig(slug: string): Promise<EmbedConfig> {
+  try {
+    const res = await fetch(`${API}/api/embed/${encodeURIComponent(slug)}/config`, { cache: "no-store" });
+    return res.ok ? ((await res.json()) as EmbedConfig) : { enabled: false };
+  } catch {
+    return { enabled: false };
   }
 }

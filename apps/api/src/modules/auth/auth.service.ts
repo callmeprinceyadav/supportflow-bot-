@@ -5,6 +5,7 @@ import type { AppContext } from "../../lib/context.ts";
 import { writeAudit } from "../../lib/audit.ts";
 import { conflict, forbidden, isUniqueViolation, notFound, unauthorized } from "../../lib/errors.ts";
 import { burnPasswordCheck, hashPassword, verifyPassword } from "./crypto.ts";
+import { invalidate, keys } from "../../lib/cache.ts";
 import { invalidateMembership, listMemberships, getUserProfile, type MembershipSummary } from "./membership.service.ts";
 import { createSession, setActiveOrganisation } from "./session.service.ts";
 
@@ -93,7 +94,7 @@ function pickActiveOrganisation(memberships: MembershipSummary[], preferredSlug?
     if (match) return match.organisation.id;
   }
   // Prefer staff roles over customer, then oldest membership.
-  const rank: Record<RoleName, number> = { ADMIN: 0, AGENT: 1, CUSTOMER: 2 };
+  const rank: Record<RoleName, number> = { ADMIN: 0, AGENT: 1, CUSTOMER: 2, GUEST: 3 };
   const sorted = [...memberships].sort((a, b) => rank[a.role] - rank[b.role]);
   return sorted[0]?.organisation.id ?? null;
 }
@@ -117,6 +118,11 @@ export async function switchOrganisation(ctx: AppContext, sessionTokenHash: stri
   // The target must be one of THIS user's ACTIVE memberships, checked server-side.
   if (!memberships.some((m) => m.organisation.id === organisationId)) throw forbidden("You are not a member of that organisation");
   await setActiveOrganisation(ctx, sessionTokenHash, organisationId);
+}
+
+export async function setEmailNotifications(ctx: AppContext, userId: string, on: boolean): Promise<void> {
+  await ctx.prisma.user.update({ where: { id: userId }, data: { emailNotifications: on } });
+  await invalidate(ctx.redis, ctx.logger, keys.userProfile(userId)); // /auth/me serves the profile from Redis
 }
 
 export async function getMe(ctx: AppContext, userId: string, activeOrganisationId: string | undefined, role: RoleName | undefined) {

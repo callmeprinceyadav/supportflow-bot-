@@ -1,19 +1,14 @@
 import type { Prisma } from "@supportflow/db";
-import type { RoleName } from "@supportflow/shared";
+import type { AssignableRole, WidgetSettings } from "@supportflow/shared";
 import type { Scope } from "../../lib/scope.ts";
 import type { AppContext } from "../../lib/context.ts";
 import { writeAudit } from "../../lib/audit.ts";
 import { cached, invalidate, keys } from "../../lib/cache.ts";
 import { conflict, notFound } from "../../lib/errors.ts";
 import { invalidateMembership } from "../auth/membership.service.ts";
+import { guestBudgetUsed } from "../widget/widget.service.ts";
+import { starterQuestionsOf, widgetOf } from "./org.settings.ts";
 
-
-/** Known keys of the `settings` JSON column. Read through this helper only, so unknown keys never reach any response. */
-interface OrgSettings { starterQuestions?: string[] }
-export function starterQuestionsOf(settings: unknown): string[] {
-  const s = (settings ?? {}) as OrgSettings;
-  return Array.isArray(s.starterQuestions) ? s.starterQuestions.filter((q): q is string => typeof q === "string").slice(0, 6) : [];
-}
 
 export async function getOrganisation(ctx: AppContext, scope: Scope) {
   const org = await ctx.prisma.organisation.findUnique({
@@ -22,13 +17,16 @@ export async function getOrganisation(ctx: AppContext, scope: Scope) {
   });
   if (!org) throw notFound();
   // Open to customers too, so only the named, customer-facing setting is returned, never the raw `settings` column.
-  return { id: org.id, name: org.name, slug: org.slug, createdAt: org.createdAt, starterQuestions: starterQuestionsOf(org.settings), role: scope.role };
+  const base = { id: org.id, name: org.name, slug: org.slug, createdAt: org.createdAt, starterQuestions: starterQuestionsOf(org.settings), role: scope.role };
+  if (scope.role !== "ADMIN") return base;
+  // Administrators also see the widget configuration and how much of today's guest budget is used (null = could not be read).
+  return { ...base, widget: widgetOf(org.settings), widgetUsedToday: await guestBudgetUsed(ctx, org.id) };
 }
 
-export async function updateOrganisation(ctx: AppContext, scope: Scope, patch: { name?: string | undefined; starterQuestions?: string[] | undefined }) {
+export async function updateOrganisation(ctx: AppContext, scope: Scope, patch: { name?: string | undefined; starterQuestions?: string[] | undefined; widget?: WidgetSettings | undefined }) {
   const org = await ctx.prisma.$transaction(async (tx) => {
     const current = await tx.organisation.findUniqueOrThrow({ where: { id: scope.organisationId }, select: { settings: true } });
-    const settings = { ...((current.settings ?? {}) as Record<string, unknown>), ...(patch.starterQuestions !== undefined ? { starterQuestions: patch.starterQuestions } : {}) };
+    const settings = { ...((current.settings ?? {}) as Record<string, unknown>), ...(patch.starterQuestions !== undefined ? { starterQuestions: patch.starterQuestions } : {}), ...(patch.widget !== undefined ? { widget: patch.widget } : {}) };
     const updated = await tx.organisation.update({
       where: { id: scope.organisationId },
       data: { ...(patch.name !== undefined ? { name: patch.name } : {}), settings: settings as Prisma.InputJsonValue },
@@ -37,8 +35,8 @@ export async function updateOrganisation(ctx: AppContext, scope: Scope, patch: {
     await writeAudit(tx, { organisationId: scope.organisationId, actorId: scope.userId, action: "org.updated", targetType: "organisation", targetId: scope.organisationId, metadata: { fields: Object.keys(patch) } });
     return updated;
   });
-  await invalidate(ctx.redis, ctx.logger, keys.publicOrg(org.slug), keys.orgName(scope.organisationId));
-  return { id: org.id, name: org.name, slug: org.slug, starterQuestions: starterQuestionsOf(org.settings) };
+  await invalidate(ctx.redis, ctx.logger, keys.publicOrg(org.slug), keys.orgName(scope.organisationId), keys.widget(org.slug)); // the widget's cached config too: a changed website list applies at once
+  return { id: org.id, name: org.name, slug: org.slug, starterQuestions: starterQuestionsOf(org.settings), widget: widgetOf(org.settings) };
 }
 
 /** Public, non-sensitive info for the customer portal landing page. Cached: it's the most-hit unauthenticated read. */
@@ -52,7 +50,7 @@ export async function listMembers(ctx: AppContext, scope: Scope) {
   const rows = await ctx.prisma.organisationMembership.findMany({
     // organisationId comes from the verified session, never from the request.
     // Agents only see staff (they need it for assignment); customers are admin-only data.
-    where: { organisationId: scope.organisationId, status: "ACTIVE", ...(scope.role === "ADMIN" ? {} : { role: { in: ["ADMIN", "AGENT"] } }) },
+    where: { organisationId: scope.organisationId, status: "ACTIVE", role: { in: scope.role === "ADMIN" ? ["ADMIN", "AGENT", "CUSTOMER"] : ["ADMIN", "AGENT"] } }, // website-widget guests are never listed
     include: { user: { select: { id: true, name: true, email: true } } },
     orderBy: { createdAt: "asc" },
     take: 500,
@@ -70,10 +68,10 @@ async function assertNotLastAdmin(tx: Prisma.TransactionClient, organisationId: 
   if (others.length === 0) throw conflict("LAST_ADMIN", "An organisation must keep at least one administrator");
 }
 
-export async function changeMemberRole(ctx: AppContext, scope: Scope, targetUserId: string, newRole: RoleName): Promise<void> {
+export async function changeMemberRole(ctx: AppContext, scope: Scope, targetUserId: string, newRole: AssignableRole): Promise<void> {
   await ctx.prisma.$transaction(async (tx) => {
     const m = await tx.organisationMembership.findUnique({ where: { organisationId_userId: { organisationId: scope.organisationId, userId: targetUserId } } });
-    if (!m || m.status !== "ACTIVE") throw notFound("Member not found"); // also the answer for members of OTHER orgs
+    if (!m || m.status !== "ACTIVE" || m.role === "GUEST") throw notFound("Member not found"); // also the answer for members of OTHER orgs, and for widget guests (never assignable a role)
     if (m.role === newRole) return;
     if (m.role === "ADMIN") await assertNotLastAdmin(tx, scope.organisationId, targetUserId);
     await tx.organisationMembership.update({

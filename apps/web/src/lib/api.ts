@@ -5,10 +5,20 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The website chat widget's visitors are not signed in: the chat iframe holds a guest token and sends it as a bearer header (cookies are
+ * unreliable inside an iframe on another website). The server then ignores any cookie. Never set in the normal app.
+ */
+let bearer: string | null = null;
+export const setBearerToken = (token: string | null) => { bearer = token; };
+
 export async function api<T = unknown>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (init.body !== undefined) headers["content-type"] = "application/json";
+  if (bearer) headers["authorization"] = `Bearer ${bearer}`;
   const res = await fetch(`/api${path}`, {
     method: init.method ?? "GET",
-    headers: init.body !== undefined ? { "content-type": "application/json" } : undefined,
+    headers,
     body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
     credentials: "same-origin",
   });

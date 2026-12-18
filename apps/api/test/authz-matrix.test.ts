@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { makePdf, ScriptedGenerationProvider } from "@supportflow/integrations/testing";
-import { Client, addStaff, newCustomer, newOrg, seedKnowledge, startTestApp, uniq, type TestApp } from "./helpers.ts";
+import { Client, addStaff, newCustomer, newGuest, newOrg, seedKnowledge, startTestApp, uniq, type TestApp } from "./helpers.ts";
 
 /**
  * THE AUTHORISATION MATRIX.
@@ -10,19 +10,21 @@ import { Client, addStaff, newCustomer, newOrg, seedKnowledge, startTestApp, uni
  * (2) checks anonymous / customer / agent / admin callers against the row, and (3) replays every route that takes an id with REAL ids
  * from organisation A as outsiders (an admin and a customer of organisation B, and a second customer of A) and demands "not found".
  */
-type Role = "customer" | "agent" | "admin";
+type Role = "customer" | "agent" | "admin" | "guest"; // guest = anonymous website-widget visitor (bearer token, not a cookie)
 type Kind = "ticket" | "doc" | "member" | "invitation" | "notification" | "conversation" | "action" | "message" | "slug";
 interface Route { key: string; roles: Role[] | "public"; kind?: Kind; body?: () => object; multipart?: boolean }
 
-const ALL: Role[] = ["customer", "agent", "admin"], STAFF: Role[] = ["agent", "admin"];
+// ALL = every signed-in ACCOUNT. A guest is not an account: it is refused everywhere unless a row names "guest".
+const ALL: Role[] = ["customer", "agent", "admin"], STAFF: Role[] = ["agent", "admin"], EVERY: Role[] = [...ALL, "guest"];
 const ROUTES: Route[] = [
   // public by design (everything else needs a session)
   { key: "POST /auth/register-organisation", roles: "public" }, { key: "POST /auth/register-customer", roles: "public" }, { key: "POST /auth/login", roles: "public" },
   { key: "POST /auth/logout", roles: "public" }, { key: "POST /auth/accept-invitation", roles: "public" }, { key: "POST /auth/password-reset/request", roles: "public" },
   { key: "POST /auth/password-reset/confirm", roles: "public" }, { key: "GET /orgs/:slug/public", roles: "public", kind: "slug" },
   { key: "GET /health/live", roles: "public" }, { key: "GET /health", roles: "public" },
+  { key: "GET /embed/:slug/config", roles: "public", kind: "slug" }, { key: "POST /embed/:slug/session", roles: "public", kind: "slug" },
   // any signed-in user
-  { key: "GET /auth/me", roles: ALL }, { key: "POST /auth/switch-organisation", roles: ALL }, { key: "POST /orgs/:slug/join", roles: ALL, kind: "slug" },
+  { key: "GET /auth/me", roles: ALL }, { key: "PATCH /auth/me", roles: ALL }, { key: "POST /auth/switch-organisation", roles: ALL }, { key: "POST /orgs/:slug/join", roles: ALL, kind: "slug" },
   { key: "GET /org", roles: ALL },
   { key: "GET /notifications", roles: ALL }, { key: "GET /notifications/unread-count", roles: ALL }, { key: "POST /notifications/read-all", roles: ALL },
   { key: "POST /notifications/:id/read", roles: ALL, kind: "notification" },
@@ -38,15 +40,20 @@ const ROUTES: Route[] = [
   { key: "PATCH /tickets/:id", roles: STAFF, kind: "ticket", body: () => ({ priority: "LOW" }) },
   // dashboards and analytics
   { key: "GET /dashboard/agent", roles: STAFF }, { key: "GET /dashboard/admin", roles: ["admin"] }, { key: "GET /analytics/overview", roles: ["admin"] },
+  { key: "GET /analytics/gaps", roles: ["admin"] }, { key: "POST /analytics/gaps/resolve", roles: ["admin"], body: () => ({ ids: ["00000000-0000-4000-8000-000000000000"], resolved: true }) },
+  { key: "POST /analytics/gaps/check", roles: ["admin"], body: () => ({ question: "How do refunds work?" }) },
   // knowledge base
   { key: "POST /knowledge/documents", roles: ["admin"], multipart: true }, { key: "GET /knowledge/documents", roles: ["admin"] }, { key: "GET /knowledge/categories", roles: ["admin"] },
   { key: "GET /knowledge/documents/:id", roles: ["admin"], kind: "doc" }, { key: "PATCH /knowledge/documents/:id", roles: ["admin"], kind: "doc", body: () => ({ title: "hacked" }) },
   { key: "DELETE /knowledge/documents/:id", roles: ["admin"], kind: "doc" }, { key: "POST /knowledge/documents/:id/reprocess", roles: ["admin"], kind: "doc" },
   { key: "POST /knowledge/documents/:id/replace", roles: ["admin"], kind: "doc", multipart: true },
+  { key: "POST /knowledge/web", roles: ["admin"], body: () => ({ url: "https://example.org/help" }) }, { key: "POST /knowledge/faq", roles: ["admin"], body: () => ({ title: "FAQ", items: [{ question: "What?", answer: "That." }] }) },
+  { key: "GET /knowledge/faq/:id", roles: ["admin"], kind: "doc" }, { key: "PUT /knowledge/faq/:id", roles: ["admin"], kind: "doc", body: () => ({ items: [{ question: "What?", answer: "That." }] }) },
   // assistant
-  { key: "POST /assistant/messages", roles: ["customer"] }, { key: "GET /assistant/conversations", roles: ["customer"] },
-  { key: "POST /assistant/messages/:id/feedback", roles: ["customer"], kind: "message", body: () => ({ helpful: true }) },
-  { key: "GET /assistant/conversations/:id", roles: ["customer"], kind: "conversation" },
+  // the ONLY routes a website-widget guest may use: ask, read its own history, rate an answer
+  { key: "POST /assistant/messages", roles: ["customer", "guest"] }, { key: "GET /assistant/conversations", roles: ["customer", "guest"] },
+  { key: "POST /assistant/messages/:id/feedback", roles: ["customer", "guest"], kind: "message", body: () => ({ helpful: true }) },
+  { key: "GET /assistant/conversations/:id", roles: ["customer", "guest"], kind: "conversation" },
   { key: "POST /assistant/actions/:id/confirm", roles: ["customer"], kind: "action" }, { key: "POST /assistant/actions/:id/cancel", roles: ["customer"], kind: "action" },
 ];
 
@@ -71,6 +78,7 @@ async function build() {
   const adminB = await newOrg(app, "Matrix Org B");
   const slugB = (await adminB.client.get("/org")).body.slug as string;
   const custB = await newCustomer(app, slugB);
+  const guestA = await newGuest(app, adminA.client, slugA), guestB = await newGuest(app, adminB.client, slugB);
 
   const marker = uniq("MARK");
   const ticket = (await custA.client.post("/tickets", { subject: `${marker}-TICKET`, description: `${marker}-DESCRIPTION` })).body.id as string;
@@ -82,9 +90,12 @@ async function build() {
   gen.resetTools([{ name: "create_support_ticket", args: { subject: `${marker}-PROPOSAL`, description: `${marker}-PROPOSED` } }]);
   const chat = await custA.client.post("/assistant/messages", { text: `Please create a ticket about ${marker} thing` });
   const action = chat.body.assistantMessage.action.id as string, conversation = chat.body.conversationId as string, message = chat.body.assistantMessage.id as string;
+  // a knowledge-gap signal carrying the marker, and proof that A's admin sees it (so "B never sees it" below means something)
+  await app.ctx.prisma.gapSignal.create({ data: { organisationId: adminA.organisationId, messageId: message, kind: "REFUSED", question: `${marker}-GAP question`, reason: "low_relevance" } });
+  expect(JSON.stringify((await adminA.client.get("/analytics/gaps")).body)).toContain(`${marker}-GAP`);
 
   const ids: Record<Kind, string> = { ticket, doc: doc!.id, member: agentA.userId, invitation, notification, conversation, action, message, slug: slugA };
-  return { marker, ids, actors: { adminA: adminA.client, agentA: agentA.client, custA: custA.client, cust2A: cust2A.client, adminB: adminB.client, custB: custB.client }, emails: [adminA.email, agentA.email, custA.email, inviteEmail] };
+  return { marker, ids, actors: { adminA: adminA.client, agentA: agentA.client, custA: custA.client, cust2A: cust2A.client, adminB: adminB.client, custB: custB.client, guestA: guestA.client, guestB: guestB.client }, emails: [adminA.email, agentA.email, custA.email, inviteEmail] };
 }
 
 beforeAll(async () => { app = await startTestApp({ generator: gen }); pdf = await makePdf(["Matrix probe page"]); world = await build(); });
@@ -95,7 +106,7 @@ const fill = (r: Route, ids: Record<Kind, string>) => r.key.split(" ")[1]!.repla
 async function call(c: Client, r: Route, p: string, valid: boolean) {
   if (r.multipart) return valid ? c.upload(p, { data: pdf, filename: "probe.pdf" }) : c.upload(p, null);
   const body = valid ? (r.body?.() ?? {}) : {};
-  switch (methodOf(r)) { case "GET": return c.get(p); case "PATCH": return c.patch(p, body); case "DELETE": return c.delete(p); default: return c.post(p, body); }
+  switch (methodOf(r)) { case "GET": return c.get(p); case "PATCH": return c.patch(p, body); case "PUT": return c.request("PUT", p, body); case "DELETE": return c.delete(p); default: return c.post(p, body); }
 }
 const probeIds = (): Record<Kind, string> => ({ ticket: NO_SUCH, doc: NO_SUCH, member: NO_SUCH, invitation: NO_SUCH, notification: NO_SUCH, conversation: NO_SUCH, action: NO_SUCH, message: NO_SUCH, slug: "no-such-org" });
 
@@ -114,8 +125,8 @@ describe("who may call what (anonymous, customer, agent, admin)", () => {
     const { actors } = world;
     const p = fill(r, probeIds());
     expect((await call(new Client(app.baseUrl), r, p, false)).status).toBe(401); // anonymous
-    const byRole: Record<Role, Client> = { customer: actors.custA, agent: actors.agentA, admin: actors.adminA };
-    for (const role of ALL) {
+    const byRole: Record<Role, Client> = { customer: actors.custA, agent: actors.agentA, admin: actors.adminA, guest: actors.guestA };
+    for (const role of EVERY) {
       const status = (await call(byRole[role], r, p, false)).status;
       if ((r.roles as Role[]).includes(role)) expect([401, 403], `${role} should be allowed`).not.toContain(status);
       else expect(status, `${role} must be refused`).toBe(403);
@@ -134,7 +145,7 @@ describe("tenant isolation sweep: outsiders get 'not found' for REAL resources o
   it.each(withIds.map((r) => [r.key, r] as const))("%s", async (_key, r) => {
     const { actors, ids } = world;
     const p = fill(r, ids);
-    const outsiders: [string, Client, Role][] = [["admin of org B", actors.adminB, "admin"], ["customer of org B", actors.custB, "customer"], ["another customer of org A", actors.cust2A, "customer"]];
+    const outsiders: [string, Client, Role][] = [["admin of org B", actors.adminB, "admin"], ["customer of org B", actors.custB, "customer"], ["another customer of org A", actors.cust2A, "customer"], ["guest of org B", actors.guestB, "guest"], ["another guest of org A", actors.guestA, "guest"]];
     for (const [who, client, role] of outsiders) {
       const allowed = (r.roles as Role[]).includes(role);
       expect((await call(client, r, p, true)).status, `${who} on ${r.key}`).toBe(allowed ? 404 : 403);
@@ -147,9 +158,9 @@ describe("tenant isolation sweep: outsiders get 'not found' for REAL resources o
 
   it("outsiders' LIST endpoints never contain a single marker, name, email or id from organisation A", async () => {
     const { actors, marker, ids, emails } = world;
-    const listings = ["/tickets", "/org", "/org/members", "/org/invitations", "/knowledge/documents", "/knowledge/categories", "/notifications", "/assistant/conversations", "/dashboard/agent", "/dashboard/admin", "/analytics/overview"];
+    const listings = ["/tickets", "/org", "/org/members", "/org/invitations", "/knowledge/documents", "/knowledge/categories", "/notifications", "/assistant/conversations", "/dashboard/agent", "/dashboard/admin", "/analytics/overview", "/analytics/gaps", "/analytics/gaps?status=resolved"];
     const needles = [marker, "Matrix Org A", ids.ticket, ids.doc, ids.member, ids.invitation, ids.notification, ids.conversation, ids.action, ...emails];
-    for (const [who, client] of [["admin B", actors.adminB], ["customer B", actors.custB]] as const) {
+    for (const [who, client] of [["admin B", actors.adminB], ["customer B", actors.custB], ["guest B", actors.guestB]] as const) {
       for (const l of listings) {
         const res = await client.get(l);
         const text = JSON.stringify(res.body);

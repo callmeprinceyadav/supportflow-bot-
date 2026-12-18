@@ -5,9 +5,12 @@ import { createPrismaClient } from "@supportflow/db";
 import { createEmbeddingProvider, createGenerationProvider, createStorage } from "@supportflow/integrations";
 import { defaultRagConfig } from "./modules/assistant/rag-config.ts";
 import { purgeOldNotifications } from "./modules/notifications/notification.service.ts";
+import { purgeOldGapSignals } from "./modules/gaps/gaps.service.ts";
+import { purgeStaleGuests } from "./modules/widget/widget.service.ts";
 import { INGEST_JOB, INGEST_JOB_OPTIONS, INGEST_QUEUE, ingestJobId, type IngestJobData } from "@supportflow/shared";
 import { createApp } from "./app.ts";
 import { loadApiConfig } from "./config.ts";
+import { createMailer } from "./lib/mailer.ts";
 
 const config = loadApiConfig();
 const logger = pino({
@@ -32,8 +35,12 @@ if (embedFake || generateFake) logger.warn({ embedder: embedder.id, generator: g
 const rag = defaultRagConfig(embedder.id);
 logger.info({ embedder: embedder.id, generator: generator.id, minScore: rag.minScore, verify: rag.verifyAnswers }, "assistant configured");
 
+if (config.mail) logger.info({ host: config.mail.host, port: config.mail.port, tls: config.mail.tls, publicUrl: config.publicUrl }, "email is on");
+else logger.warn("email is OFF (SMTP_HOST not set): password-reset emails cannot be sent (use `npm run reset-link` to help someone), and invitations show the link to the admin instead");
+if (config.exposeDevTokens) logger.warn("EXPOSE_DEV_TOKENS is ON: reset and invitation tokens are returned in responses. Never run like this on a public server.");
+
 const app = createApp({
-  prisma, redis, logger, config, storage: createStorage(), ai: { embedder, generator }, rag,
+  prisma, redis, logger, config, storage: createStorage(), mailer: createMailer(config.mail, logger), ai: { embedder, generator }, rag,
   jobs: {
     enqueueIngest: async (documentId, version) => {
       await ingestQueue.add(INGEST_JOB, { documentId, version }, {
@@ -57,7 +64,9 @@ const cleanup = setInterval(async () => {
       prisma.passwordResetToken.deleteMany({ where: { expiresAt: { lt: now } } }),
     ]);
     const n = await purgeOldNotifications(prisma);
-    if (s.count || p.count || n) logger.info({ sessions: s.count, resetTokens: p.count, notifications: n }, "expired rows cleaned");
+    const g = await purgeOldGapSignals(prisma);
+    const guests = await purgeStaleGuests(prisma);
+    if (s.count || p.count || n || g || guests) logger.info({ sessions: s.count, resetTokens: p.count, notifications: n, gapSignals: g, guests }, "expired rows cleaned");
   } catch (err) {
     logger.warn({ err: err instanceof Error ? err.message : String(err) }, "cleanup failed");
   }

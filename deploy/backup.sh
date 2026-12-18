@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Read only the two values we need, as plain text (sourcing .env would run it as shell: a "&" or space in a password would break it).
-envval() { grep -E "^$1=" .env | head -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//'; }
+envval() { { grep -E "^$1=" .env || true; } | head -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//'; } # a missing key is "", not a silent pipefail exit
 DATABASE_URL="${DATABASE_URL:-$(envval DATABASE_URL)}"; STORAGE_DIR="${STORAGE_DIR:-$(envval STORAGE_DIR)}"
 dir="${1:-./backups}"; keep="${2:-14}"; stamp=$(date +%Y%m%d-%H%M%S)
 mkdir -p "$dir"; umask 077

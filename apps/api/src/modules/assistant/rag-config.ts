@@ -1,6 +1,16 @@
 export interface RagConfig {
   /** Nearest chunks fetched from the database before filtering. */
   candidateLimit: number;
+  /**
+   * Hybrid search: besides the nearest vectors, chunks that contain the question's distinctive words (codes, versions, part numbers:
+   * words with digits) take part in the ranking. Fixes the one thing embeddings are bad at, telling E-2205 from E-2207. Measured in
+   * eval/retrieval-bench.ts (docs/decisions.md ADR-127). Set RAG_HYBRID=off to go back to vector-only.
+   */
+  hybrid: boolean;
+  /** How many keyword matches are considered. */
+  keywordCandidates: number;
+  /** A chunk must hold at least this share of the question's distinctive words to count as a keyword match. */
+  keywordMinCover: number;
   /** Most chunks ever placed in the prompt. */
   topK: number;
   /**
@@ -28,6 +38,9 @@ export function defaultRagConfig(embedderId: string, env: Record<string, string 
   const num = (v: string | undefined, d: number) => (v !== undefined && v !== "" && Number.isFinite(Number(v)) ? Number(v) : d);
   return {
     candidateLimit: 20,
+    hybrid: env.RAG_HYBRID !== "off",
+    keywordCandidates: 20,
+    keywordMinCover: 0.5,
     topK: num(env.RAG_TOP_K, 6),
     // fake: measured (relevant 0.29-0.39, irrelevant <= 0.19).
     // gemini-embedding-2: measured with the real model on the eval set (17 answerable: 0.709-0.804; 11 unanswerable: 0.530-0.700).

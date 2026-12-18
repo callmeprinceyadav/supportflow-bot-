@@ -3,6 +3,17 @@ import { z } from "zod";
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 export const MAX_PDF_PAGES = 500;
 
+/** What an administrator can add to the knowledge base (Phase 15). */
+export const documentSourceSchema = z.enum(["PDF", "DOCX", "TEXT", "FAQ", "WEB"]);
+export type DocumentSource = z.infer<typeof documentSourceSchema>;
+/** File extensions accepted by the upload form, per source. (.doc, the old Word format, is deliberately not supported.) */
+export const UPLOAD_EXTENSIONS = { PDF: [".pdf"], DOCX: [".docx"], TEXT: [".txt", ".md"] } as const;
+export const UPLOAD_ACCEPT = ".pdf,.docx,.txt,.md";
+/** The most text kept from one Word file or web page (characters). Longer sources are refused, not silently cut. */
+export const MAX_SOURCE_CHARS = 3_000_000;
+/** Largest web page that is downloaded (bytes, after decompression). */
+export const MAX_WEB_BYTES = 5 * 1024 * 1024;
+
 export const documentStatusSchema = z.enum(["UPLOADED", "PROCESSING", "READY", "FAILED"]);
 export type DocumentStatus = z.infer<typeof documentStatusSchema>;
 
@@ -36,3 +47,26 @@ export interface IngestJobData { documentId: string; version: number }
 export const INGEST_JOB_OPTIONS = { attempts: 4, backoff: { type: "exponential" as const, delay: 5000 }, removeOnComplete: true, removeOnFail: true };
 export const ingestJobId = (documentId: string, version: number) => `${documentId}-v${version}`;
 
+
+// ───────────── Phase 15: web pages and FAQs ─────────────
+export const MAX_FAQ_ITEMS = 200;
+export const faqItemSchema = z.object({
+  question: z.string().trim().min(3).max(300),
+  answer: z.string().trim().min(1).max(4000),
+});
+export type FaqItem = z.infer<typeof faqItemSchema>;
+export const faqSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  category: category.nullable().optional(),
+  items: z.array(faqItemSchema).min(1).max(MAX_FAQ_ITEMS),
+});
+export type FaqInput = z.infer<typeof faqSchema>;
+/** Replacing the questions of an existing FAQ (the title and category are edited with the normal "Edit"). */
+export const faqItemsSchema = z.object({ items: faqSchema.shape.items });
+
+export const webPageSchema = z.object({
+  url: z.string().trim().min(8).max(2000),
+  title: z.string().trim().min(1).max(200).optional(),
+  category: category.nullable().optional(),
+});
+export type WebPageInput = z.infer<typeof webPageSchema>;

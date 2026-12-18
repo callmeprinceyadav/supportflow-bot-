@@ -1,5 +1,9 @@
 @import "tailwindcss";
 
+/* The accent is a plain variable so the website widget can re-colour itself per organisation (an organisation sets it in Settings).
+   `@theme inline` copies VALUES into the utility classes, so the theme points at these variables instead of repeating the colour. */
+:root { --primary: #4338ca; --primary-hover: #3730a3; --primary-foreground: #ffffff; }
+
 @theme inline {
   --color-background: #f8fafc;
   --color-foreground: #0f172a;
@@ -8,9 +12,9 @@
   --color-muted-foreground: #475569;
   --color-border: #e2e8f0;
   --color-input: #cbd5e1;
-  --color-primary: #4338ca;
-  --color-primary-hover: #3730a3;
-  --color-primary-foreground: #ffffff;
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-foreground: var(--primary-foreground);
   --color-danger: #b91c1c;
   --color-danger-soft: #fef2f2;
   --color-success: #15803d;
@@ -21,4 +25,4 @@
 }
 
 body { background: var(--color-background); color: var(--color-foreground); font-family: var(--font-sans); }
-:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }

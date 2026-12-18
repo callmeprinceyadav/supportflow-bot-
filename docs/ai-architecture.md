@@ -224,3 +224,37 @@ Not measured (yet): answer *quality* in production (only the offline evaluation 
 - Small talk gets a fixed reply with the organisation's suggested questions (no search, no model call).
 - The figure guard now ignores enumeration labels and records the offending figures when it refuses (`meta.reasonDetail`).
 - Real-Gemini evaluation after the change: answers 72/72 and tool calling 40/40 over two runs (details and the two earlier runs in docs/decisions.md, "Evaluation after Phase 10").
+
+## Phase 11: knowledge gaps (closing the loop)
+- Every refusal for a documentation reason, and every "not helpful" vote, becomes a signal with the question's embedding. Refusals reuse the query vector the search already computed; a down-vote costs one embedding call.
+- The admin report groups signals by topic with average-linkage clustering (threshold 0.80). Both were chosen from measurements on real `gemini-embedding-2` vectors: different topics can be as similar as 0.83 pairwise, so a simple cut-off or a greedy pass merges them (ADR-104).
+- "Try it now" runs the exact customer pipeline for one question and saves nothing, so an admin can check that a newly uploaded document really answers it before marking the topic resolved. A topic that keeps getting refused after being resolved is flagged "Back again".
+- This replaces "Why it could not answer" counts as the main signal for what to write next; the counts remain on the overview.
+
+## Phase 12: the assistant for website visitors
+- The same pipeline answers visitors (evidence gate, validation, citations, refusals, follow-up suggestions, gap signals). Differences for guests: no history from other people, **no tool stage** (nothing to attach a ticket to), a fixed refusal that points to the support portal, turns tagged `channel: "widget"` for analytics, and every question that reaches the AI counts against the organisation's daily budget. Small talk is free.
+
+## Phase 14: hybrid retrieval
+Retrieval used to be one step: nearest vectors. It is now two searches blended:
+
+1. **Vectors** (as before): the 20 chunks closest in meaning.
+2. **Exact words**: the question is split into plain words; only words containing a digit are trusted (`E-2205`, `v7.2.4`, `HX-3302`). Each chunk that contains at least half of those words (weighted by how rare each word is in this organisation's documents) is a keyword match. At most 20 are kept.
+3. **Blend** by reciprocal rank fusion; ties go to the keyword match. Every chunk, whichever search found it, gets its **cosine score**, because
+4. the **evidence gate is unchanged** and decides by cosine alone: a chunk found only by keyword still needs a similar-enough meaning to be evidence.
+
+Why only digit words: embeddings are good at meaning and bad at telling `E-2205` from `E-2207`. Letting ordinary words vote too made generic words ("hub", "device") outvote the meaning and cost 25-40 points of first-place accuracy on paraphrased questions; the numbers are in `apps/api/eval/reports/retrieval-bench-gemini.md`. `RAG_HYBRID=off` restores vector-only.
+
+```mermaid
+flowchart LR
+  Q[Question] --> E[Embed]
+  Q --> W[Split into words]
+  E --> V[20 nearest vectors]
+  W --> D[Keep words with digits]
+  D --> K[Chunks holding at least half of their rarity weight]
+  V --> F[Blend: reciprocal rank fusion]
+  K --> F
+  F --> C[Every chunk gets its cosine score]
+  C --> G{Evidence gate: cosine only}
+  G -->|passes| M[Model answers from these chunks]
+  G -->|nothing passes| A[Honest refusal]
+```

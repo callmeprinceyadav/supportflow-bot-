@@ -15,6 +15,7 @@ export function TeamView({ me }: { me: Me }) {
   const invites = useFetch<{ invitations: Invitation[] }>("/org/invitations");
   const [error, setError] = useState<string | null>(null);
   const [link, setLink] = useState<string | null>(null);
+  const [emailedTo, setEmailedTo] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function run(fn: () => Promise<unknown>) {
@@ -25,10 +26,12 @@ export function TeamView({ me }: { me: Me }) {
     e.preventDefault();
     const form = e.currentTarget;
     const d = new FormData(form);
-    setBusy(true); setError(null); setLink(null);
+    setBusy(true); setError(null); setLink(null); setEmailedTo(null);
     try {
-      const res = await api<{ devToken?: string }>("/org/invitations", { method: "POST", body: { email: String(d.get("email")), role: String(d.get("role")) } });
-      if (res.devToken) setLink(`${window.location.origin}/accept-invitation?token=${encodeURIComponent(res.devToken)}`);
+      const to = String(d.get("email"));
+      const res = await api<{ emailed: boolean; devToken?: string }>("/org/invitations", { method: "POST", body: { email: to, role: String(d.get("role")) } });
+      if (res.emailed) setEmailedTo(to);
+      else if (res.devToken) setLink(`${window.location.origin}/accept-invitation?token=${encodeURIComponent(res.devToken)}`);
       form.reset();
       await invites.reload();
     } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
@@ -80,9 +83,10 @@ export function TeamView({ me }: { me: Me }) {
                 <div><Label htmlFor="inv-role">Role</Label><Select id="inv-role" name="role" defaultValue="AGENT"><option value="AGENT">Agent</option><option value="ADMIN">Administrator</option></Select></div>
                 <Button type="submit" disabled={busy} className="w-full">{busy ? "Creating…" : "Create invitation"}</Button>
               </form>
+              {emailedTo && <Alert tone="success" className="mt-3 break-words">Invitation emailed to {emailedTo}. The link works once and expires in 7 days.</Alert>}
               {link && (
                 <Alert tone="warning" className="mt-3 break-all">
-                  Email sending isn’t set up yet, so share this one-time link yourself (valid 7 days):
+                  We couldn’t email this invitation (email isn’t set up, or sending failed), so share this one-time link yourself (valid 7 days):
                   <input readOnly aria-label="Invitation link" value={link} onFocus={(e) => e.currentTarget.select()} className="mt-2 w-full rounded border border-input bg-card px-2 py-1 text-xs text-foreground" />
                 </Alert>
               )}

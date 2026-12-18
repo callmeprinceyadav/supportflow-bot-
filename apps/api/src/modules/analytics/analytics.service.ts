@@ -35,7 +35,7 @@ async function compute(ctx: AppContext, scope: Scope, days: Range) {
   const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - days)); // start of the day `days` ago, UTC
   const p = ctx.prisma;
 
-  const [ticketsPerDay, viaAssistant, handoffs, firstResponse, resolution, turnsByKind, turnsPerDay, unanswered, proposals, usage, votes] = await Promise.all([
+  const [ticketsPerDay, viaAssistant, handoffs, firstResponse, resolution, turnsByKind, turnsPerDay, unanswered, proposals, usage, votes, widgetTurns] = await Promise.all([
     p.$queryRaw<DayRow[]>`SELECT date_trunc('day', "createdAt")::date AS d, count(*)::int AS n FROM tickets WHERE "organisationId" = ${org}::uuid AND "createdAt" >= ${since} GROUP BY 1`,
     p.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM ticket_events WHERE "organisationId" = ${org}::uuid AND type = 'CREATED' AND "toValue" = 'assistant' AND "createdAt" >= ${since}`,
     p.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM ticket_events WHERE "organisationId" = ${org}::uuid AND type = 'HANDOFF_REQUESTED' AND "createdAt" >= ${since}`,
@@ -77,6 +77,10 @@ async function compute(ctx: AppContext, scope: Scope, days: Range) {
     p.$queryRaw<{ vote: string; n: number }[]>`
       SELECT meta->>'feedback' AS vote, count(*)::int AS n FROM messages
       WHERE "organisationId" = ${org}::uuid AND role = 'ASSISTANT' AND "createdAt" >= ${since} AND meta->>'feedback' IS NOT NULL GROUP BY 1`,
+    // Questions that came through the website widget (anonymous visitors): tagged when saved. Greetings are not questions.
+    p.$queryRaw<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM messages
+      WHERE "organisationId" = ${org}::uuid AND role = 'ASSISTANT' AND "createdAt" >= ${since} AND meta->>'channel' = 'widget' AND coalesce(meta->>'kind', 'ANSWER') <> 'GREETING'`,
   ]);
 
   const createdTotal = ticketsPerDay.reduce((n, r) => n + r.n, 0);
@@ -120,6 +124,7 @@ async function compute(ctx: AppContext, scope: Scope, days: Range) {
     assistant: {
       turns,
       questions,
+      widgetQuestions: widgetTurns[0]!.n, // of `questions`, how many came from the website widget
       byKind: kinds,
       feedback: { helpful, notHelpful, helpfulRate: helpful + notHelpful === 0 ? null : helpful / (helpful + notHelpful) },
       rates: { answered: rate(kinds.ANSWER!), refused: rate(kinds.ABSTAIN!), clarified: rate(kinds.CLARIFY!), escalated: rate(kinds.PROPOSAL!) },

@@ -105,10 +105,10 @@ export function ForgotForm() {
   if (sent) {
     return (
       <div className="space-y-3">
-        <Alert tone="success">If that email has an account, a reset link has been prepared.</Alert>
+        <Alert tone="success">If that email has an account, a reset link is on its way. If nothing arrives within a few minutes, check your spam folder or ask your administrator.</Alert>
         {devToken && (
           <Alert tone="warning">
-            Development mode (no email sender yet):{" "}
+            Development mode (tokens are shown on screen):{" "}
             <Link className="font-medium underline" href={`/reset-password?token=${encodeURIComponent(devToken)}`}>open your reset link</Link>.
           </Alert>
         )}

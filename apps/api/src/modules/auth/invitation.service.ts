@@ -2,6 +2,8 @@ import type { RoleName } from "@supportflow/shared";
 import type { AppContext } from "../../lib/context.ts";
 import { writeAudit } from "../../lib/audit.ts";
 import { badRequest, conflict, isUniqueViolation, notFound, unauthorized } from "../../lib/errors.ts";
+import { invitationEmail } from "../../lib/mail-templates.ts";
+import { publicLink } from "../../lib/mail-send.ts";
 import { generateToken, hashPassword, hashToken } from "./crypto.ts";
 import { invalidateMembership } from "./membership.service.ts";
 import { createSession } from "./session.service.ts";
@@ -33,8 +35,22 @@ export async function createInvitation(ctx: AppContext, scope: { organisationId:
     await writeAudit(tx, { organisationId: scope.organisationId, actorId: scope.userId, action: "invitation.created", targetType: "invitation", targetId: inv.id, metadata: { role } });
     return inv;
   });
-  // The raw token is shown once (and only emailed in a later phase); only its hash is stored.
-  return { id: invitation.id, email, role, expiresAt: invitation.expiresAt, token };
+  // Emailed here and the admin WAITS for the outcome (unlike a password reset, nothing is being hidden), so they can be told honestly.
+  // If email is off or the send failed, `emailed` is false and the route hands the admin the link to pass on themselves.
+  let emailed = false;
+  const url = publicLink(ctx, "/accept-invitation", { token });
+  if (ctx.mailer.enabled && url) {
+    const [org, inviter] = await Promise.all([
+      ctx.prisma.organisation.findUnique({ where: { id: scope.organisationId }, select: { name: true } }),
+      ctx.prisma.user.findUnique({ where: { id: scope.userId }, select: { name: true } }),
+    ]);
+    try {
+      await ctx.mailer.send({ to: email, ...invitationEmail({ orgName: org?.name ?? "your team", inviterName: inviter?.name ?? "A colleague", role, url, days: INVITE_TTL_MS / 86_400_000 }) });
+      emailed = true;
+    } catch { /* logged by the mailer; the admin gets the link instead */ }
+  }
+  // The raw token exists only in memory here (and in the email): only its hash is stored.
+  return { id: invitation.id, email, role, expiresAt: invitation.expiresAt, token, emailed };
 }
 
 export function listPendingInvitations(ctx: AppContext, organisationId: string) {

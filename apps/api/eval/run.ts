@@ -68,7 +68,7 @@ async function newCustomer(label: "A" | "B", slug: string, run: number) {
 
 interface Outcome {
   c: Case; kind: Kind; content: string; citations: { title: string; page: number | null; snippet: string }[]; offerHuman: boolean;
-  wallMs: number; reason: string | null; topScore: number | null; retrieved: { title: string; page: number | null }[]; selected: { title: string; page: number | null }[];
+  wallMs: number; reason: string | null; reasonDetail: string[] | null; topScore: number | null; retrieved: { title: string; page: number | null }[]; selected: { title: string; page: number | null }[];
   tokens: { in: number; out: number }; serverMs: number; embeddingModel: string; generationModel: string | null; failures: string[]; pass: boolean;
   run: number; /** the provider was unavailable even after retries: measures the quota/outage, not the assistant */ errored: boolean;
 }
@@ -119,7 +119,8 @@ async function main() {
   const label = (ids: string[]) => ids.map((id) => docLabel.get(id)).filter((x): x is { title: string; page: number | null } => !!x);
   for (let run = 1; run <= repeat; run++) {
     const customers = toolsOnly ? ({} as never) : { A: await newCustomer("A", orgs.A.slug, run), B: await newCustomer("B", orgs.B.slug, run) };
-    for (const c of toolsOnly ? [] : CASES) {
+    const only = process.argv.find((a) => a.startsWith("--only="))?.split("=")[1]?.split(",");
+    for (const c of toolsOnly ? [] : CASES.filter((x) => !only || only.includes(x.id))) {
       const http = customers[c.org];
       // Gemini rate limits (429) / overload (503) are the PROVIDER's state, not the assistant's behaviour: pace requests and retry.
       const post = async (body: unknown) => {
@@ -137,14 +138,14 @@ async function main() {
       const res = await post({ text: c.question, ...(conversationId ? { conversationId } : {}) });
       const wallMs = Math.round(performance.now() - t0);
       if (res.status !== 200) {
-        outcomes.push({ c, run, errored: true, kind: "ABSTAIN", content: `HTTP ${res.status} ${res.json?.error?.code}`, citations: [], offerHuman: false, wallMs, reason: "http_error", topScore: null, retrieved: [], selected: [], tokens: { in: 0, out: 0 }, serverMs: 0, embeddingModel: "?", generationModel: null, failures: [`request failed after retries: ${res.status} ${res.json?.error?.code}`], pass: false });
+        outcomes.push({ c, run, errored: true, kind: "ABSTAIN", content: `HTTP ${res.status} ${res.json?.error?.code}`, citations: [], offerHuman: false, wallMs, reason: "http_error", reasonDetail: null, topScore: null, retrieved: [], selected: [], tokens: { in: 0, out: 0 }, serverMs: 0, embeddingModel: "?", generationModel: null, failures: [`request failed after retries: ${res.status} ${res.json?.error?.code}`], pass: false });
         process.stdout.write("!");
         continue;
       }
       const a = res.json.assistantMessage;
       const m = ((await prisma.message.findUniqueOrThrow({ where: { id: a.id } })).meta ?? {}) as any;
       const base = {
-        c, run, errored: false, kind: a.kind as Kind, content: a.content as string, citations: a.citations, offerHuman: a.offerHuman as boolean, wallMs, reason: m.reason ?? null, topScore: m.topScore ?? null,
+        c, run, errored: false, kind: a.kind as Kind, content: a.content as string, citations: a.citations, offerHuman: a.offerHuman as boolean, wallMs, reason: m.reason ?? null, reasonDetail: Array.isArray(m.reasonDetail) ? m.reasonDetail : null, topScore: m.topScore ?? null,
         retrieved: label((m.retrieved ?? []).slice(0, 6).map((x: any) => x.chunkId)), selected: label(m.selectedChunkIds ?? []),
         tokens: m.tokens ?? { in: 0, out: 0 }, serverMs: m.timingsMs?.total ?? 0, embeddingModel: m.embeddingModel ?? "?", generationModel: m.generationModel ?? null,
       };
@@ -207,7 +208,7 @@ async function main() {
   const failed = by((o) => !o.pass);
   lines.push("", `## Failures (${failed.length})`, "");
   if (errored.length) lines.push(`> ${errored.length} request(s) failed because the AI provider stayed unavailable (rate limit/overload) after retries; they are excluded from the metrics above.`, "");
-  for (const o of failed) lines.push(`- **${o.c.id}**${repeat > 1 ? ` (run ${o.run})` : ""} [${o.c.category}] "${o.c.question}" → ${o.kind}${o.reason ? ` (${o.reason})` : ""}, top score ${o.topScore?.toFixed(3) ?? "n/a"}\n  - ${o.failures.join("\n  - ")}\n  - response: ${o.content.slice(0, 200).replace(/\n/g, " ")}`);
+  for (const o of failed) lines.push(`- **${o.c.id}**${repeat > 1 ? ` (run ${o.run})` : ""} [${o.c.category}] "${o.c.question}" → ${o.kind}${o.reason ? ` (${o.reason}${o.reasonDetail?.length ? `: figures not found in the cited sources or the question: ${o.reasonDetail.join(", ")}` : ""})` : ""}, top score ${o.topScore?.toFixed(3) ?? "n/a"}\n  - ${o.failures.join("\n  - ")}\n  - response: ${o.content.slice(0, 200).replace(/\n/g, " ")}`);
   if (!failed.length) lines.push("None.");
 
 
@@ -308,7 +309,7 @@ async function main() {
   fs.mkdirSync(dir, { recursive: true });
   const mode = (fake ? "offline" : "gemini") + (toolsOnly ? "-tools" : "");
   fs.writeFileSync(path.join(dir, `latest-${mode}.md`), report + "\n");
-  fs.writeFileSync(path.join(dir, `latest-${mode}.json`), JSON.stringify(outcomes.map((o) => ({ run: o.run, errored: o.errored, id: o.c.id, category: o.c.category, question: o.c.question, kind: o.kind, pass: o.pass, failures: o.failures, topScore: o.topScore, reason: o.reason, content: o.content, citations: o.citations.map((c) => `${c.title}#${c.page}`), serverMs: o.serverMs, tokens: o.tokens })), null, 2));
+  fs.writeFileSync(path.join(dir, `latest-${mode}.json`), JSON.stringify(outcomes.map((o) => ({ run: o.run, errored: o.errored, id: o.c.id, category: o.c.category, question: o.c.question, kind: o.kind, pass: o.pass, failures: o.failures, topScore: o.topScore, reason: o.reason, reasonDetail: o.reasonDetail, content: o.content, citations: o.citations.map((c) => `${c.title}#${c.page}`), serverMs: o.serverMs, tokens: o.tokens })), null, 2));
   console.log(`\nreport written to eval/reports/latest-${mode}.md`);
   await prisma.$disconnect();
   redis.disconnect();

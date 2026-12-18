@@ -19,7 +19,7 @@ await build({
   entryPoints: {
     "api/server": path.join(root, "apps/api/src/server.ts"),
     "worker/worker": path.join(root, "apps/worker/src/worker.ts"),
-    "worker/pdf-extract-child": path.join(root, "apps/worker/src/ingest/pdf-extract-child.ts"),
+    "worker/extract-child": path.join(root, "apps/worker/src/ingest/extract-child.ts"),
   },
   outdir: path.join(root, "dist"),
   outExtension: { ".js": ".mjs" },
@@ -28,4 +28,4 @@ await build({
   banner: { js: 'import { createRequire as __cr } from "node:module"; const require = __cr(import.meta.url);' },
   logLevel: "info",
 });
-console.log("built dist/api/server.mjs, dist/worker/worker.mjs, dist/worker/pdf-extract-child.mjs");
+console.log("built dist/api/server.mjs, dist/worker/worker.mjs, dist/worker/extract-child.mjs");

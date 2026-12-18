@@ -8,6 +8,8 @@ import { authenticate } from "./middleware/auth.ts";
 import { originCheck } from "./middleware/csrf.ts";
 import { writeRateLimit } from "./middleware/write-limit.ts";
 import { analyticsRouter } from "./modules/analytics/analytics.routes.ts";
+import { gapsRouter } from "./modules/gaps/gaps.routes.ts";
+import { widgetRouter } from "./modules/widget/widget.routes.ts";
 import { assistantRouter } from "./modules/assistant/assistant.routes.ts";
 import { authRouter } from "./modules/auth/auth.routes.ts";
 import { healthRouter, type HealthDeps } from "./modules/health/health.routes.ts";
@@ -65,6 +67,8 @@ export function createApp(ctx: AppContext, overrides: { health?: HealthDeps } = 
   app.use("/api", assistantRouter(ctx));
   app.use("/api", notificationRouter(ctx));
   app.use("/api", analyticsRouter(ctx));
+  app.use("/api", gapsRouter(ctx));
+  app.use("/api", widgetRouter(ctx));
 
   app.use((_req, res) => {
     res.status(404).json({ error: { code: "NOT_FOUND", message: "Route not found" } });

@@ -36,11 +36,11 @@ export function listMemberships(ctx: AppContext, userId: string): Promise<Member
   });
 }
 
-export interface UserProfile { id: string; email: string; name: string }
+export interface UserProfile { id: string; email: string; name: string; emailNotifications: boolean }
 
 export function getUserProfile(ctx: AppContext, userId: string): Promise<UserProfile | null> {
   return cached(ctx.redis, ctx.logger, keys.userProfile(userId), PROFILE_TTL, () =>
-    ctx.prisma.user.findUnique({ where: { id: userId }, select: { id: true, email: true, name: true } }),
+    ctx.prisma.user.findUnique({ where: { id: userId }, select: { id: true, email: true, name: true, emailNotifications: true } }),
   );
 }
 

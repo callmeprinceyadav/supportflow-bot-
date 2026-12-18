@@ -29,10 +29,22 @@ declare global {
   }
 }
 
-/** Runs on every request: authenticates if a valid session cookie is present, otherwise does nothing. */
+const BEARER = /^Bearer ([A-Za-z0-9_-]{20,200})$/;
+
+/**
+ * Runs on every request. Two ways to present a session, and they are deliberately NOT interchangeable:
+ *   - the session COOKIE: signed-in people (admin, agent, customer). A GUEST session found in a cookie is ignored.
+ *   - an `Authorization: Bearer` header: website-widget visitors only (the chat iframe cannot rely on cookies on another site).
+ *     A bearer token that is malformed, unknown, expired or belongs to anyone but a GUEST is treated as "not signed in", and when the
+ *     header is present the cookie is ignored altogether, so an admin testing the widget in the same browser still acts as a guest there.
+ */
 export function authenticate(ctx: AppContext) {
   return async (req: Request, _res: Response, next: NextFunction) => {
-    const token = req.cookies?.[ctx.config.cookieName];
+    const header = req.headers.authorization;
+    const viaBearer = header !== undefined;
+    let token: unknown;
+    if (viaBearer) token = BEARER.exec(header)?.[1];
+    else token = req.cookies?.[ctx.config.cookieName];
     if (typeof token !== "string" || token.length === 0 || token.length > 200) return next();
 
     const sessionTokenHash = hashToken(token);
@@ -48,14 +60,16 @@ export function authenticate(ctx: AppContext) {
         auth.role = role;
       }
     }
+    if (viaBearer !== (auth.role === "GUEST")) return next(); // bearer <=> guest, never the other way round
     req.auth = auth;
     next();
   };
 }
 
-/** 401 unless logged in. */
+/** 401 unless logged in. Website-widget guests are not accounts: they get 403 here (and from every requireRole that does not name GUEST). */
 export function requireAuth(req: Request, _res: Response, next: NextFunction) {
   if (!req.auth) return next(unauthorized());
+  if (req.auth.role === "GUEST") return next(forbidden());
   next();
 }
 

@@ -11,10 +11,10 @@ export interface SessionData {
 }
 
 /** Creates a session and returns the RAW token (goes into the cookie, nowhere else). */
-export async function createSession(ctx: AppContext, userId: string, activeOrganisationId: string | null): Promise<string> {
+export async function createSession(ctx: AppContext, userId: string, activeOrganisationId: string | null, ttlSeconds: number = ctx.config.sessionTtlSeconds): Promise<string> {
   const token = generateToken();
   const tokenHash = hashToken(token);
-  const expiresAt = new Date(Date.now() + ctx.config.sessionTtlSeconds * 1000);
+  const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
 
   // Postgres first: it is the source of truth.
   await ctx.prisma.session.create({ data: { tokenHash, userId, activeOrganisationId, expiresAt } });

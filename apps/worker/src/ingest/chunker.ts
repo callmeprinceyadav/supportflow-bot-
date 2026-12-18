@@ -1,6 +1,6 @@
 export interface Chunk {
-  /** 1-based page the text came from. Chunks never span pages, so a citation like "p. 3" is exact. */
-  pageNumber: number;
+  /** 1-based page the text came from (PDF only; null for Word files, web pages and FAQs). Chunks never span pages, so a citation like "p. 3" is exact. */
+  pageNumber: number | null;
   /** 0-based position within the document, in reading order. */
   index: number;
   text: string;
@@ -95,10 +95,10 @@ export function chunkPage(rawText: string, opts: ChunkOptions = DEFAULT_CHUNK_OP
   return kept.length > 0 ? kept : chunks.slice(0, 1); // a short page keeps its only chunk
 }
 
-export function chunkPages(pages: string[], opts: ChunkOptions = DEFAULT_CHUNK_OPTIONS): Chunk[] {
+export function chunkPages(pages: string[], opts: ChunkOptions = DEFAULT_CHUNK_OPTIONS, paged = true): Chunk[] {
   const out: Chunk[] = [];
   pages.forEach((text, i) => {
-    for (const piece of chunkPage(text, opts)) out.push({ pageNumber: i + 1, index: out.length, text: piece });
+    for (const piece of chunkPage(text, opts)) out.push({ pageNumber: paged ? i + 1 : null, index: out.length, text: piece });
   });
   return out;
 }

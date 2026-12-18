@@ -1,8 +1,12 @@
 import { z } from "zod";
+import { widgetSettingsSchema } from "./widget.ts";
 
 export const roleSchema = z.enum(["ADMIN", "AGENT", "CUSTOMER"]);
 export const staffRoleSchema = z.enum(["ADMIN", "AGENT"]);
-export type RoleName = z.infer<typeof roleSchema>;
+/** Roles an administrator can assign. */
+export type AssignableRole = z.infer<typeof roleSchema>;
+/** Every role a session can hold. GUEST (anonymous website-widget visitor) is created only by the widget and can never be assigned or invited. */
+export type RoleName = AssignableRole | "GUEST";
 
 // Emails are normalised once, here, so "A@x.com" and "a@x.com" are the same account.
 export const emailSchema = z.string().trim().toLowerCase().pipe(z.email().max(254));
@@ -42,6 +46,7 @@ export const acceptInvitationSchema = z.object({
   password: passwordSchema.optional(),
 });
 
+export const updatePreferencesSchema = z.object({ emailNotifications: z.boolean() }).strict();
 export const passwordResetRequestSchema = z.object({ email: emailSchema });
 export const passwordResetConfirmSchema = z.object({ token: tokenSchema, password: passwordSchema });
 
@@ -51,7 +56,8 @@ export const starterQuestionsSchema = z.array(z.string().trim().min(5, "Each sug
 export const updateOrganisationSchema = z.object({
   name: z.string().trim().min(2).max(100).optional(),
   starterQuestions: starterQuestionsSchema.optional(),
-}).refine((v) => v.name !== undefined || v.starterQuestions !== undefined, { message: "Nothing to update" });
+  widget: widgetSettingsSchema.optional(),
+}).refine((v) => v.name !== undefined || v.starterQuestions !== undefined || v.widget !== undefined, { message: "Nothing to update" });
 
 export type RegisterOrganisationInput = z.infer<typeof registerOrganisationSchema>;
 export type RegisterCustomerInput = z.infer<typeof registerCustomerSchema>;

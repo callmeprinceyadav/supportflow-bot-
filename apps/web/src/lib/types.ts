@@ -1,9 +1,9 @@
-import type { ActionView, AssistantKind, Citation, DocumentStatus, RoleName, TicketPriority, TicketStatus } from "@supportflow/shared";
+import type { ActionView, AssistantKind, Citation, DocumentSource, DocumentStatus, RoleName, TicketPriority, TicketStatus } from "@supportflow/shared";
 
 export type Role = RoleName;
 export interface Person { id: string; name: string; email: string }
 export interface Me {
-  user: { id: string; email: string; name: string };
+  user: { id: string; email: string; name: string; emailNotifications: boolean };
   activeOrganisationId: string | null;
   role: Role | null;
   memberships: { organisation: { id: string; name: string; slug: string }; role: Role }[];
@@ -42,7 +42,7 @@ export interface AdminDashboard {
 }
 
 export interface KnowledgeDoc {
-  id: string; title: string; originalFilename: string; category: string | null; status: DocumentStatus; errorMessage: string | null;
+  id: string; title: string; originalFilename: string; category: string | null; sourceType: DocumentSource; sourceUrl: string | null; status: DocumentStatus; errorMessage: string | null;
   pageCount: number | null; sizeBytes: number; version: number; embeddingModel: string | null; chunkCount: number;
   uploadedBy: string; createdAt: string; updatedAt: string; processedAt: string | null;
 }
@@ -77,7 +77,7 @@ export interface AnalyticsOverview {
     medianFirstResponseMinutes: number | null; firstResponseSample: number; medianResolutionMinutes: number | null; resolutionSample: number;
   };
   assistant: {
-    turns: number; questions: number; byKind: Record<"ANSWER" | "CLARIFY" | "ABSTAIN" | "PROPOSAL" | "ACTION_RESULT" | "GREETING", number>;
+    turns: number; questions: number; widgetQuestions: number; byKind: Record<"ANSWER" | "CLARIFY" | "ABSTAIN" | "PROPOSAL" | "ACTION_RESULT" | "GREETING", number>;
     feedback: { helpful: number; notHelpful: number; helpfulRate: number | null };
     rates: { answered: number | null; refused: number | null; clarified: number | null; escalated: number | null };
     turnsPerDay: { date: string; count: number }[]; unansweredReasons: { reason: string; n: number }[];
@@ -88,3 +88,13 @@ export interface AnalyticsOverview {
     totals: { requests: number; tokensIn: number; tokensOut: number }; pricingConfigured: boolean; estimatedCostUsd: number | null; costNote: string;
   };
 }
+
+export interface GapGroup {
+  id: string; title: string; count: number; refused: number; notHelpful: number; examples: string[];
+  reasons: { reason: string; n: number }[]; firstAsked: string; lastAsked: string; resolvedAt: string | null; previouslyResolvedAt: string | null; ids: string[];
+}
+export interface GapsReport {
+  range: { days: number; since: string }; status: "open" | "resolved";
+  totals: { signals: number; groups: number; truncated: boolean }; groups: GapGroup[];
+}
+export interface GapCheck { kind: AssistantKind; text: string; citations: Citation[]; reason: string | null }

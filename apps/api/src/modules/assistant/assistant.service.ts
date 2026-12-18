@@ -8,12 +8,15 @@ import { enforceRateLimit } from "../../lib/rate-limit.ts";
 import { bumpDashboards } from "../dashboard/dashboard.cache.ts";
 import type { HistoryTurn } from "./prompt.ts";
 import { runPipeline, type PipelineResult } from "./pipeline.ts";
+import { GUEST_ABSTAIN_TEXT } from "./small-talk.ts";
 import { STATE_CHANGING, type Proposal } from "./tools/definitions.ts";
 import { actionView, createPendingAction } from "./tools/actions.service.ts";
 import { assistantMessageDto, type StoredMeta } from "./tools/dto.ts";
 import { looksLikeUserAttack } from "./injection-scan.ts";
 import { detectSmallTalk, smallTalkReply } from "./small-talk.ts";
-import { starterQuestionsOf } from "../orgs/org.service.ts";
+import { starterQuestionsOf } from "../orgs/org.settings.ts";
+import { recordRefusal, syncVote } from "../gaps/gaps.service.ts";
+import { consumeGuestBudget, tryConsumeGuestBudget, widgetOrgById } from "../widget/widget.service.ts";
 import { looksLikeActionRequest, proposeAction, type ProposeResult, type TicketHint } from "./tools/propose.ts";
 import { readTicketStatus } from "./tools/status.ts";
 import type { Scope } from "../../lib/scope.ts";
@@ -62,10 +65,14 @@ interface Turn {
 }
 
 export async function sendMessage(ctx: AppContext, scope: Scope, input: { conversationId?: string | undefined; text: string }) {
-  await enforceRateLimit(ctx.redis, ctx.logger, "assistant", scope.userId, ctx.config.rateLimits.assistantPerUser);
+  const guest = scope.role === "GUEST"; // an anonymous website-widget visitor
+  await enforceRateLimit(ctx.redis, ctx.logger, "assistant", scope.userId, guest ? ctx.config.rateLimits.guestAssistantPerGuest : ctx.config.rateLimits.assistantPerUser);
   if (input.conversationId) await ownConversation(ctx, scope, input.conversationId);
 
   const orgName = await organisationName(ctx, scope.organisationId);
+  // A guest's session outlives a widget that was switched off: it must stop working at once, not after it expires.
+  const widget = guest ? await widgetOrgById(ctx, scope.organisationId) : null;
+  if (guest && !widget?.enabled) throw new AppError(403, "WIDGET_UNAVAILABLE", "This chat is not available.");
 
   // ---- Small talk: a fixed friendly reply, with the organisation's suggested questions after a greeting. No search, no model.
   const smallTalk = detectSmallTalk(input.text);
@@ -73,6 +80,9 @@ export async function sendMessage(ctx: AppContext, scope: Scope, input: { conver
     const starters = smallTalk === "greeting" ? await starterQuestions(ctx, scope.organisationId) : [];
     return persistTurn(ctx, scope, input, { content: smallTalkReply(smallTalk, orgName, starters.length > 0), kind: "GREETING", citations: [], suggestions: starters, meta: { kind: "GREETING", smallTalk } }, null, null);
   }
+
+  // From here on the question will spend AI quota. Guests draw on the organisation's daily budget (the hard ceiling on what strangers can cost).
+  if (widget) await consumeGuestBudget(ctx, scope.organisationId, widget.dailyLimit);
 
   const history = input.conversationId ? await loadHistory(ctx, input.conversationId) : [];
   const toolDeps = { generator: ctx.ai.generator, logger: ctx.logger };
@@ -82,7 +92,8 @@ export async function sendMessage(ctx: AppContext, scope: Scope, input: { conver
   // A message that is itself an attack on the assistant never reaches the tool stage (it is still answered, i.e. refused, by the normal flow).
   const attack = looksLikeUserAttack(input.text);
   const askTools = async (afterAbstain: boolean) => proposeAction(toolDeps, { organisationName: orgName, question: input.text, history, tickets: await recentTicketHints(ctx, scope), afterAbstain });
-  if (!attack && looksLikeActionRequest(input.text)) tool = await askTools(false);
+  // Guests have no account to attach a ticket to: they never reach the tool stage (they are pointed to the support portal instead).
+  if (!attack && !guest && looksLikeActionRequest(input.text)) tool = await askTools(false);
 
   // ---- Stage 2: otherwise answer from the knowledge base; and if THAT finds nothing, give the tool stage a chance.
   let rag: PipelineResult | null = null;
@@ -100,7 +111,7 @@ export async function sendMessage(ctx: AppContext, scope: Scope, input: { conver
       throw err;
     }
     const suspicious = rag.reason === "prompt_leak" || rag.reason === "provider_blocked";
-    if (rag.kind === "ABSTAIN" && !tool && !suspicious && !attack) tool = await askTools(true);
+    if (rag.kind === "ABSTAIN" && !tool && !suspicious && !attack && !guest) tool = await askTools(true);
   }
 
   // ---- Decide what this turn is. Wording is chosen by the BACKEND; the model only ever supplies draft arguments.
@@ -113,12 +124,12 @@ export async function sendMessage(ctx: AppContext, scope: Scope, input: { conver
     const p = proposal as NonNullable<Turn["proposal"]>;
     turn = { content: proposalText(p, rag !== null), kind: "PROPOSAL", citations: [], proposal: p, meta: { ...(rag?.meta ?? {}), kind: "PROPOSAL", tool: p.tool, ...(rag ? { ragReason: rag.reason } : {}) } };
   } else {
-    turn = { content: rag!.text, kind: rag!.kind, citations: rag!.citations, suggestions: rag!.suggestions, meta: rag!.meta as unknown as Record<string, unknown> };
+    turn = { content: guest && rag!.kind === "ABSTAIN" ? GUEST_ABSTAIN_TEXT : rag!.text, kind: rag!.kind, citations: rag!.citations, suggestions: rag!.suggestions, meta: rag!.meta as unknown as Record<string, unknown> };
   }
 
   // For analytics and the evaluation: which model made the tool decision, and what it chose (internal; never returned to customers).
   turn.meta = { ...turn.meta, toolStage: tool ? { model: tool.usage?.model ?? null, proposed: proposal?.tool ?? null, rejected: tool.rejected } : null };
-  return persistTurn(ctx, scope, input, turn, rag, tool);
+  return persistTurn(ctx, scope, input, turn, rag, tool, { gap: !attack });
 }
 
 async function starterQuestions(ctx: AppContext, organisationId: string): Promise<string[]> {
@@ -127,8 +138,9 @@ async function starterQuestions(ctx: AppContext, organisationId: string): Promis
 }
 
 /** Saves the customer's message, the assistant's turn, any proposal and the usage records in ONE transaction. */
-async function persistTurn(ctx: AppContext, scope: Scope, input: { conversationId?: string | undefined; text: string }, turn: Turn, rag: PipelineResult | null, tool: ProposeResult | null) {
+async function persistTurn(ctx: AppContext, scope: Scope, input: { conversationId?: string | undefined; text: string }, turn: Turn, rag: PipelineResult | null, tool: ProposeResult | null, opts: { gap: boolean } = { gap: false }) {
   if (turn.suggestions?.length) turn.meta = { ...turn.meta, suggestions: turn.suggestions };
+  if (scope.role === "GUEST") turn.meta = { ...turn.meta, channel: "widget" }; // analytics: questions that came through the website widget
   const saved = await ctx.prisma.$transaction(async (tx) => {
     // organisationId + customerId come from the session; a new conversation is created only now, after success.
     const conversationId = input.conversationId ?? (await tx.conversation.create({ data: { organisationId: scope.organisationId, customerId: scope.userId, title: input.text.slice(0, 80) }, select: { id: true } })).id;
@@ -145,6 +157,9 @@ async function persistTurn(ctx: AppContext, scope: Scope, input: { conversationI
       select: { id: true, content: true, createdAt: true, citations: true, meta: true },
     });
     await tx.conversation.update({ where: { id: conversationId }, data: { updatedAt: new Date() } });
+    // Knowledge gaps: a refusal caused by missing/weak documentation (also when a ticket was offered instead). Messages that looked
+    // like attacks on the assistant are not "gaps" and would only clutter the admin's report.
+    if (rag && opts.gap) await recordRefusal(tx, ctx.ai.embedder.id, { organisationId: scope.organisationId, messageId: assistant.id, question: input.text, rag });
 
     // Usage: one row per model call, tied to the organisation and the customer. Embedding tokens are estimates (chars/4).
     const ragOutcome = rag ? (rag.kind === "ANSWER" ? "ANSWERED" : "ABSTAINED") : null; // a clarifying question is "not answered yet"
@@ -204,12 +219,16 @@ export async function getConversation(ctx: AppContext, scope: Scope, id: string)
 export async function setFeedback(ctx: AppContext, scope: Scope, messageId: string, helpful: boolean | null) {
   const m = await ctx.prisma.message.findFirst({
     where: { id: messageId, organisationId: scope.organisationId, role: "ASSISTANT", conversation: { customerId: scope.userId } },
-    select: { id: true, meta: true },
+    select: { id: true, meta: true, createdAt: true, conversationId: true },
   });
   if (!m) throw notFound("Message not found");
   const meta = { ...((m.meta ?? {}) as Record<string, unknown>) };
   if (helpful === null) delete meta.feedback; else meta.feedback = helpful ? "up" : "down";
   await ctx.prisma.message.update({ where: { id: m.id }, data: { meta: meta as Prisma.InputJsonValue } });
+  // Knowledge gaps. A guest's thumbs-down costs one embedding call, so guests rate-limit their votes and pay for that call from the daily budget.
+  if (scope.role === "GUEST") await enforceRateLimit(ctx.redis, ctx.logger, "guest-vote", scope.userId, ctx.config.rateLimits.guestVotePerGuest);
+  await syncVote(ctx, scope, { id: m.id, createdAt: m.createdAt, conversationId: m.conversationId, meta }, (meta.feedback as "up" | "down" | undefined) ?? null,
+    scope.role === "GUEST" ? () => tryConsumeGuestBudget(ctx, scope.organisationId) : undefined);
   await bumpDashboards(ctx, scope.organisationId); // analytics shows the helpful rate
   return { feedback: (meta.feedback as "up" | "down" | undefined) ?? null };
 }

@@ -22,7 +22,8 @@
     "build:server": "node scripts/build.mjs",
     "start:api": "node --env-file=.env dist/api/server.mjs",
     "start:worker": "node --env-file=.env dist/worker/worker.mjs",
-    "docs": "node scripts/docs-server.mjs"
+    "docs": "node scripts/docs-server.mjs",
+    "reset-link": "tsx --env-file=.env scripts/reset-link.mts"
   },
   "devDependencies": {
     "typescript": "~5.9.3",

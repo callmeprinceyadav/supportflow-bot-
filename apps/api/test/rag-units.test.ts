@@ -154,3 +154,39 @@ describe("prompt construction", () => {
     expect(p).not.toContain("z".repeat(51));
   });
 });
+
+describe("unsupportedNumbers: what is NOT a figure (false refusals seen in the real-Gemini eval), and what still is", () => {
+  const src = (n: number, content: string) => ({ n, documentId: "d", title: "T", page: null, chunkId: "c", content });
+  const docs = [src(1, "Annual plans: prorated refund within 60 days of purchase. Contact support with your invoice number."), src(3, "Settings, then Subscription, then Cancel plan. Data is kept for 30 days.")];
+  const bad = (answer: string, question = "How do I cancel?") => unsupportedNumbers(answer, docs, question);
+
+  it("several citations in one marker are citations, not figures", () => {
+    expect(bad("You can cancel at any time [1, 3]. Refund within 60 days [1,3].")).toEqual([]);
+    expect(bad("See [1-3] and [1; 3].")).toEqual([]);
+    expect(bad("Refund within 60 days [1, 3]. Cancel for free in 45 days [1, 3].")).toEqual(["45"]); // the marker is skipped, the figure next to it is not
+  });
+  it("a numbered list the model wrote on one line is a list", () => {
+    expect(bad("Follow these steps: 1. Go to Settings [3]. 2. Select Subscription [3]. 3. Choose Cancel plan [3].")).toEqual([]);
+    expect(bad("**Steps** 1. Go to Settings [1]. 2. Select Subscription. 3. Select Cancel plan [1].")).toEqual([]);
+  });
+  it("...but only a real run: a made-up figure that looks like a marker is still caught", () => {
+    expect(bad("Refunds take 45. Then you get your money back [1].")).toEqual(["45"]); // not after a sentence end, not 1,2,3
+    expect(bad("Contact support. 45. Done [1].")).toEqual(["45"]); // after a sentence end, but not a run starting at 1
+    expect(bad("Do this. 2. Then that. 3. Then more [1].")).toEqual(["2", "3"]); // a run must start at 1
+    expect(bad("Do this. 1. Then that [1].")).toEqual(["1"]); // one lone marker is not a list
+    expect(bad("The fee is 1. Then add 2. Then pay 3. Done [1].")).toEqual(["1", "2", "3"]); // looks like 1, 2, 3 but each follows a word, not a sentence end or colon
+  });
+  it("'one' as a pronoun is not a figure; 'one' as an amount still is", () => {
+    expect(bad("Use one of the codes you were given [1].")).toEqual([]);
+    expect(bad("No one else can do it, and each one is single use [1].")).toEqual([]);
+    expect(bad("Refunds take one year [1].")).toEqual(["1"]);
+    expect(bad("You get one free month [1].")).toEqual(["1"]);
+    expect(bad("Refunds take one day, or one of the longer options [1].")).toEqual(["1"]);
+  });
+  it("invented figures are still refused, next to all of the above", () => {
+    expect(bad("1. Go to Settings [3]. 2. Wait 90 days [3]. 3. Done [1, 3].")).toEqual(["90"]);
+    expect(bad("Refund within 14 days [1, 3].")).toEqual(["14"]);
+    expect(bad("Refund within 60 days [1].")).toEqual([]);
+  });
+});
+

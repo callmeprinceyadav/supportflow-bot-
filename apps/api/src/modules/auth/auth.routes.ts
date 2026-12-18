@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import {
-  acceptInvitationSchema, loginSchema, passwordResetConfirmSchema, passwordResetRequestSchema,
+  acceptInvitationSchema, loginSchema, passwordResetConfirmSchema, passwordResetRequestSchema, updatePreferencesSchema,
   registerCustomerSchema, registerOrganisationSchema, switchOrganisationSchema,
 } from "@supportflow/shared";
 import type { AppContext } from "../../lib/context.ts";
@@ -61,6 +61,11 @@ export function authRouter(ctx: AppContext): Router {
   router.get("/auth/me", requireAuth, async (req, res) => {
     const a = req.auth!;
     res.json(await auth.getMe(ctx, a.userId, a.organisationId, a.role));
+  });
+
+  router.patch("/auth/me", requireAuth, validateBody(updatePreferencesSchema), async (req, res) => {
+    await auth.setEmailNotifications(ctx, req.auth!.userId, req.body.emailNotifications);
+    res.status(204).end();
   });
 
   router.post("/auth/switch-organisation", requireAuth, validateBody(switchOrganisationSchema), async (req, res) => {

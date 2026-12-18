@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
 import multer from "multer";
-import { MAX_UPLOAD_BYTES, listDocumentsQuerySchema, updateDocumentSchema, uploadFieldsSchema, type ListDocumentsQuery } from "@supportflow/shared";
+import { MAX_UPLOAD_BYTES, faqItemsSchema, faqSchema, listDocumentsQuerySchema, updateDocumentSchema, uploadFieldsSchema, webPageSchema, type ListDocumentsQuery } from "@supportflow/shared";
 import type { AppContext } from "../../lib/context.ts";
 import { badRequest } from "../../lib/errors.ts";
 import { enforceRateLimit } from "../../lib/rate-limit.ts";
@@ -20,7 +20,7 @@ export function knowledgeRouter(ctx: AppContext): Router {
   }).single("file");
 
   const fileOrFail = (req: Request): kb.UploadedFile => {
-    if (!req.file) throw badRequest('Attach a PDF in the "file" field');
+    if (!req.file) throw badRequest('Attach a file in the "file" field');
     return { buffer: req.file.buffer, originalname: req.file.originalname };
   };
   const fieldsOrFail = (req: Request): kb.UploadFields => {
@@ -39,6 +39,24 @@ export function knowledgeRouter(ctx: AppContext): Router {
     const scope = orgScope(req);
     await enforceRateLimit(ctx.redis, ctx.logger, "upload", scope.userId, ctx.config.rateLimits.uploadPerUser);
     res.status(202).json(await kb.replaceDocument(ctx, scope, idParam(req.params.id), fileOrFail(req)));
+  });
+  router.post("/knowledge/web", admin, validateBody(webPageSchema), async (req, res) => {
+    const scope = orgScope(req);
+    await enforceRateLimit(ctx.redis, ctx.logger, "upload", scope.userId, ctx.config.rateLimits.uploadPerUser);
+    res.status(202).json(await kb.createWebDocument(ctx, scope, req.body));
+  });
+  router.post("/knowledge/faq", admin, validateBody(faqSchema), async (req, res) => {
+    const scope = orgScope(req);
+    await enforceRateLimit(ctx.redis, ctx.logger, "upload", scope.userId, ctx.config.rateLimits.uploadPerUser);
+    res.status(202).json(await kb.createFaq(ctx, scope, req.body));
+  });
+  router.get("/knowledge/faq/:id", admin, async (req, res) => {
+    res.json(await kb.getFaqItems(ctx, orgScope(req), idParam(req.params.id)));
+  });
+  router.put("/knowledge/faq/:id", admin, validateBody(faqItemsSchema), async (req, res) => {
+    const scope = orgScope(req);
+    await enforceRateLimit(ctx.redis, ctx.logger, "upload", scope.userId, ctx.config.rateLimits.uploadPerUser);
+    res.status(202).json(await kb.replaceFaqItems(ctx, scope, idParam(req.params.id), req.body.items));
   });
   router.post("/knowledge/documents/:id/reprocess", admin, async (req, res) => {
     res.status(202).json(await kb.reprocessDocument(ctx, orgScope(req), idParam(req.params.id)));

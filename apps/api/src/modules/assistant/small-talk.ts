@@ -28,3 +28,6 @@ export function smallTalkReply(kind: SmallTalk, orgName: string, hasStarters: bo
       return "Glad I could help. If anything else comes up, just ask here, or send a request to our team.";
   }
 }
+
+/** What a website visitor sees when the documentation has no answer: there is no "pass this to our team" button for guests (they have no account), so it points to the support portal, which the widget links. */
+export const GUEST_ABSTAIN_TEXT = "I couldn't find a reliable answer to that in our documentation, and I'd rather not guess. Our support team can help: use the link below to contact them.";

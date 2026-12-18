@@ -4,6 +4,7 @@ import { LocalStorage } from "./storage/local.ts";
 import type { StorageProvider } from "./storage/types.ts";
 
 export * from "./ai/index.ts";
+export { checkWebUrl, isPublicAddress, normaliseWebUrl, UnsafeUrlError, WEB_PORTS } from "./net/safe-url.ts";
 export { LocalStorage } from "./storage/local.ts";
 export type { StorageProvider } from "./storage/types.ts";
 

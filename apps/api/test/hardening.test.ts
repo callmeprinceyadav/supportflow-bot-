@@ -67,7 +67,7 @@ describe("the public health endpoint reveals no internals", () => {
 });
 
 describe("production-mode behaviour", () => {
-  it("secure cookies, and invitation / reset tokens are NOT returned in responses", async () => {
+  it("secure cookies; a reset token is NEVER returned, an invitation link only to the inviting admin and only when it could not be emailed", async () => {
     const p = await startTestApp({ config: { cookieSecure: true, exposeDevTokens: false }, keepData: true });
     try {
       const c = new Client(p.baseUrl);
@@ -79,7 +79,8 @@ describe("production-mode behaviour", () => {
       expect(cookie).toMatch(/SameSite=Lax/i);
       const inv = await c.post("/org/invitations", { email: `${uniq("i")}@example.com`, role: "AGENT" });
       expect(inv.status).toBe(201);
-      expect(JSON.stringify(inv.body)).not.toMatch(/devToken|token/i);
+      // email is off in this app, so the admin is handed the link to pass on (otherwise nobody could ever be invited); see ADR-120
+      expect(inv.body.emailed).toBe(false); expect(typeof inv.body.devToken).toBe("string");
       const reset = await new Client(p.baseUrl).post("/auth/password-reset/request", { email });
       expect(reset.status).toBe(202);
       expect(reset.body).toEqual({ ok: true });

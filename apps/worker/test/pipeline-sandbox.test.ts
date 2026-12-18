@@ -24,7 +24,7 @@ describe("the real ingestion pipeline parses PDFs in the sandbox", () => {
       spawned.calls.length = 0;
       await processDocument(env.deps, { documentId: d.id, version: 1 });
 
-      const call = spawned.calls.find((c) => c.args.some((a) => a.endsWith("pdf-extract-child.ts")));
+      const call = spawned.calls.find((c) => c.args.some((a) => a.endsWith("extract-child.ts")));
       expect(call, "the pipeline did not start the sandboxed child").toBeDefined();
       expect(call!.command).toBe(process.execPath);
       expect(Object.keys(call!.env).sort()).toEqual(["HOME", "PATH"]);

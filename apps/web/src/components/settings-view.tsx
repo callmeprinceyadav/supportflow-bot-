@@ -1,5 +1,6 @@
 "use client";
 import { useState } from "react";
+import type { WidgetSettings } from "@supportflow/shared";
 import { api, errorMessage } from "@/lib/api";
 import { useFetch } from "@/lib/use-fetch";
 import { Alert, Loading } from "@/components/ui/alert";
@@ -7,9 +8,10 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Textarea } from "@/components/ui/input";
 import { PageHeader } from "@/components/page-header";
+import { WidgetSettingsCard } from "@/components/widget-settings";
 
 export function SettingsView() {
-  const org = useFetch<{ id: string; name: string; slug: string; starterQuestions: string[] }>("/org");
+  const org = useFetch<{ id: string; name: string; slug: string; starterQuestions: string[]; widget: WidgetSettings; widgetUsedToday: number | null }>("/org");
   const [msg, setMsg] = useState<{ tone: "success" | "danger"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   if (org.loading && !org.data) return <Loading />;
@@ -41,6 +43,7 @@ export function SettingsView() {
           </CardContent>
         </Card>
         <StarterQuestions key={org.data.id} initial={org.data.starterQuestions} onSaved={() => void org.reload()} />
+        <WidgetSettingsCard key={`widget-${org.data.id}`} slug={org.data.slug} initial={org.data.widget} usedToday={org.data.widgetUsedToday} onSaved={() => void org.reload()} />
         <Card>
           <CardHeader><CardTitle>Customer portal</CardTitle></CardHeader>
           <CardContent className="space-y-2 text-sm">

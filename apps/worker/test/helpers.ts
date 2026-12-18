@@ -45,3 +45,30 @@ export async function addDocument(env: Env, orgId: string, adminId: string, pdf:
 }
 
 export const job = (documentId: string, version = 1, attemptsMade = 0, attempts = 4) => ({ data: { documentId, version }, attemptsMade, opts: { attempts } });
+
+// ───────────── Phase 15: Word files, web pages, FAQs ─────────────
+import { zipSync, strToU8 } from "fflate";
+import type { DocumentSource } from "@supportflow/db";
+
+/** A minimal but valid .docx: `bodyXml` goes inside <w:body>. */
+export function makeDocx(bodyXml: string, extra: Record<string, Uint8Array> = {}): Buffer {
+  const doc = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${bodyXml}</w:body></w:document>`;
+  const files: Record<string, Uint8Array> = {
+    "[Content_Types].xml": strToU8(`<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>`),
+    "word/document.xml": strToU8(doc), ...extra,
+  };
+  return Buffer.from(zipSync(files));
+}
+export const docxPara = (text: string, style?: string, list = false) =>
+  `<w:p><w:pPr>${style ? `<w:pStyle w:val="${style}"/>` : ""}${list ? `<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>` : ""}</w:pPr><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
+
+/** Creates an UPLOADED document of any source, exactly as the API would (the stored file is `data`). */
+export async function addSource(env: Env, orgId: string, adminId: string, source: DocumentSource, data: Buffer, extra: { title?: string; sourceUrl?: string } = {}) {
+  const ext = { PDF: "pdf", DOCX: "docx", TEXT: "txt", FAQ: "faq.json", WEB: "url.txt" }[source];
+  const storageKey = `${orgId}/${randomUUID()}.${ext}`;
+  await env.deps.storage.put(storageKey, data);
+  return env.prisma.knowledgeDocument.create({
+    data: { organisationId: orgId, uploadedById: adminId, title: extra.title ?? `${source} doc`, originalFilename: `file.${ext}`, storageKey, mimeType: "application/octet-stream", sizeBytes: data.length,
+      checksum: createHash("sha256").update(data).update(randomUUID()).digest("hex"), sourceType: source, sourceUrl: extra.sourceUrl ?? null },
+  });
+}

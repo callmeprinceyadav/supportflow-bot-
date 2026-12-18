@@ -12,6 +12,7 @@ import { createPrismaClient, type PrismaClient } from "@supportflow/db";
 import { createApp } from "../src/app.ts";
 import { defaultRateLimits, loadApiConfig, type RateLimitConfig } from "../src/config.ts";
 import type { AppContext } from "../src/lib/context.ts";
+import { disabledMailer, type Mailer } from "../src/lib/mailer.ts";
 import type { HealthDeps } from "../src/modules/health/health.routes.ts";
 
 export const ORIGIN = "http://127.0.0.1:3100";
@@ -29,16 +30,16 @@ export interface TestApp {
 }
 
 const HIGH = { limit: 100000, windowSec: 60 };
-const relaxedLimits: RateLimitConfig = { loginPerIp: HIGH, loginPerEmail: HIGH, registerPerIp: HIGH, resetPerIp: HIGH, uploadPerUser: HIGH, assistantPerUser: HIGH, ticketCreatePerUser: HIGH, writePerUser: HIGH, writePerIp: HIGH };
+const relaxedLimits: RateLimitConfig = { loginPerIp: HIGH, loginPerEmail: HIGH, registerPerIp: HIGH, resetPerIp: HIGH, uploadPerUser: HIGH, assistantPerUser: HIGH, ticketCreatePerUser: HIGH, writePerUser: HIGH, writePerIp: HIGH, guestSessionPerIp: HIGH, guestSessionsPerOrg: HIGH, guestAssistantPerGuest: HIGH, guestAssistantPerIp: HIGH, guestVotePerGuest: HIGH };
 
-export async function startTestApp(opts: { rateLimits?: Partial<RateLimitConfig>; health?: HealthDeps; generator?: GenerationProvider; rag?: Partial<RagConfig>; /** Skip the database truncate + Redis flush: for a SECOND app started mid-file, so it doesn't wipe the first app's data. */ keepData?: boolean; /** Capture/inspect logs. */ logger?: import("pino").Logger; /** Point the app's Redis client somewhere else (e.g. a dead port) to test degraded modes. */ redisUrl?: string; /** Override config fields (e.g. production behaviour). */ config?: Partial<import("../src/config.ts").ApiConfig> } = {}): Promise<TestApp> {
+export async function startTestApp(opts: { rateLimits?: Partial<RateLimitConfig>; health?: HealthDeps; generator?: GenerationProvider; rag?: Partial<RagConfig>; /** Skip the database truncate + Redis flush: for a SECOND app started mid-file, so it doesn't wipe the first app's data. */ keepData?: boolean; /** Send email through this (default: email off). */ mailer?: Mailer; /** Capture/inspect logs. */ logger?: import("pino").Logger; /** Point the app's Redis client somewhere else (e.g. a dead port) to test degraded modes. */ redisUrl?: string; /** Override config fields (e.g. production behaviour). */ config?: Partial<import("../src/config.ts").ApiConfig> } = {}): Promise<TestApp> {
   const dbUrl = process.env.DATABASE_URL_TEST;
   if (!dbUrl || !/test/.test(new URL(dbUrl).pathname)) {
     // Tests TRUNCATE tables. Refuse to run against anything that isn't obviously a test database.
     throw new Error("DATABASE_URL_TEST must be set and its database name must contain 'test'");
   }
   const redisUrl = `${process.env.REDIS_URL}/15`; // dedicated Redis logical DB, flushed by tests
-  const config = loadApiConfig({ ...process.env, NODE_ENV: "test", DATABASE_URL: dbUrl, REDIS_URL: redisUrl });
+  const config = loadApiConfig({ ...process.env, NODE_ENV: "test", EXPOSE_DEV_TOKENS: "true", DATABASE_URL: dbUrl, REDIS_URL: redisUrl });
   config.rateLimits = { ...relaxedLimits, ...opts.rateLimits };
   Object.assign(config, opts.config ?? {});
 
@@ -54,7 +55,7 @@ export async function startTestApp(opts: { rateLimits?: Partial<RateLimitConfig>
   const embedder = new HashEmbeddingProvider(768);
   const ctx: AppContext = {
     prisma, redis, logger: opts.logger ?? pino({ level: "silent" }), config,
-    storage: new LocalStorage(storageDir),
+    storage: new LocalStorage(storageDir), mailer: opts.mailer ?? disabledMailer,
     jobs: { enqueueIngest: async (documentId, version) => { enqueued.push({ documentId, version }); } },
     ai: { embedder, generator: opts.generator ?? new ScriptedGenerationProvider([{ answerable: false, answer: "", used_sources: [], clarifying_question: "" }]) },
     rag: { ...defaultRagConfig(embedder.id, {}), ...opts.rag },
@@ -90,6 +91,8 @@ export interface Res { status: number; body: any; headers: Headers }
 /** A tiny browser stand-in: keeps cookies between calls and sends an Origin like a real browser. */
 export class Client {
   cookie: string | undefined;
+  /** A website-widget guest token: sent as `Authorization: Bearer`, which makes the server ignore any cookie. */
+  bearer: string | undefined;
   constructor(private baseUrl: string) {}
 
   async request(method: string, path: string, body?: unknown, extraHeaders: Record<string, string> = {}): Promise<Res> {
@@ -97,6 +100,7 @@ export class Client {
     if (body !== undefined) headers["content-type"] = "application/json";
     if (method !== "GET" && !("origin" in headers)) headers["origin"] = ORIGIN;
     if (this.cookie) headers["cookie"] = this.cookie;
+    if (this.bearer) headers["authorization"] = `Bearer ${this.bearer}`;
     const res = await fetch(`${this.baseUrl}/api${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     for (const line of res.headers.getSetCookie()) {
       const pair = line.split(";")[0]!;
@@ -114,6 +118,7 @@ export class Client {
     for (const [k, v] of Object.entries(fields)) form.append(k, v);
     const headers: Record<string, string> = { origin: ORIGIN };
     if (this.cookie) headers["cookie"] = this.cookie;
+    if (this.bearer) headers["authorization"] = `Bearer ${this.bearer}`;
     const res = await fetch(`${this.baseUrl}/api${path}`, { method: "POST", headers, body: form });
     const text = await res.text();
     let body: unknown = undefined;
@@ -157,6 +162,20 @@ export async function newCustomer(app: TestApp, orgSlug: string) {
   const res = await client.post("/auth/register-customer", { organisationSlug: orgSlug, name: "Customer", email, password: PASSWORD });
   if (res.status !== 201) throw new Error(`customer failed: ${res.status} ${JSON.stringify(res.body)}`);
   return { client, email, userId: res.body.user.id as string };
+}
+
+/** The widget settings a test admin turns on (a website, so the schema accepts `enabled`). */
+export const WIDGET_ON = { enabled: true, allowedOrigins: ["https://www.example.com"], dailyLimit: 200, color: "#4338ca", title: "" };
+
+/** Turns the website widget on for an organisation (as its admin) and returns a guest, like a visitor's chat iframe would. */
+export async function newGuest(app: TestApp, admin: Client, slug: string, widget: Partial<typeof WIDGET_ON> = {}) {
+  const set = await admin.patch("/org", { widget: { ...WIDGET_ON, ...widget } });
+  if (set.status !== 200) throw new Error(`widget settings failed: ${set.status} ${JSON.stringify(set.body)}`);
+  const client = new Client(app.baseUrl);
+  const res = await client.post(`/embed/${slug}/session`, {});
+  if (res.status !== 201) throw new Error(`guest session failed: ${res.status} ${JSON.stringify(res.body)}`);
+  client.bearer = res.body.token as string;
+  return { client, token: res.body.token as string };
 }
 
 export { defaultRateLimits };

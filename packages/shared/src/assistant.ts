@@ -49,3 +49,16 @@ export const confirmActionSchema = z.object({
   description: z.string().trim().min(1).max(2000).optional(),
 });
 export type ConfirmActionInput = z.infer<typeof confirmActionSchema>;
+
+// ───────────── Knowledge gaps (Phase 11, admin only) ─────────────
+
+/** Mark a group of gap signals resolved (or reopen them). The ids come from a group in GET /analytics/gaps. */
+export const resolveGapsSchema = z.object({
+  ids: z.array(z.string().uuid()).min(1).max(300),
+  resolved: z.boolean(),
+});
+export type ResolveGapsInput = z.infer<typeof resolveGapsSchema>;
+
+/** "Try it now": run one question through the assistant without saving anything, to see if a new document fixed the gap. */
+export const checkGapSchema = z.object({ question: z.string().trim().min(1).max(300) });
+export type CheckGapInput = z.infer<typeof checkGapSchema>;

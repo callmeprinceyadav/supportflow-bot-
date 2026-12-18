@@ -43,10 +43,31 @@ export function numbersIn(text: string): Set<string> {
  * Returns the offending numbers (empty = fine).
  */
 export function unsupportedNumbers(answer: string, citedSources: Source[], question: string): string[] {
-  // Not facts: citation markers, "1." list numbering, and enumeration labels such as "Step 2" or "Option 1".
-  const body = answer.replace(/\[\d+\]/g, " ").replace(/^\s*\d+[.)]\s+/gm, "").replace(/\b(step|option|method|way|part)\s+\d{1,2}\b/gi, "$1");
+  // Not facts: citation markers (one or several: "[1]", "[1, 3]", "[1-3]"), list numbering (at the start of a line, or inline when the model
+  // put a whole list on one line), enumeration labels such as "Step 2" or "Option 1", and "one" used as a pronoun ("one of the codes").
+  const body = stripInlineListMarkers(answer.replace(/\[\s*\d+(?:\s*[,;\u2013-]\s*\d+)*\s*\]/g, " "))
+    .replace(/^\s*\d+[.)]\s+/gm, "").replace(/\b(step|option|method|way|part)\s+\d{1,2}\b/gi, "$1")
+    .replace(PRONOUN_ONE, " ");
   const allowed = numbersIn(`${citedSources.map((s) => s.content).join("\n")}\n${question}`);
   return [...numbersIn(body)].filter((n) => !allowed.has(n));
+}
+
+/** "one of the", "no one", "which one", "one another", "one or more": the pronoun, not the figure. ("one year", "one device" stay figures.) */
+const PRONOUN_ONE = /\b(?:one\s+(?:of|another|or|by)\b|(?:no|any|every|each|which|the|this|that|that's|whichever|someone|anyone|everyone)\s+one\b)/gi;
+
+/**
+ * A list the model wrote on ONE line: "Steps: 1. Go to Settings. 2. Select Subscription. 3. Confirm." The markers count only when they
+ * follow the end of a sentence or a colon AND run 1, 2, 3... in order, so a made-up "within 60. Then ..." is never mistaken for one.
+ */
+function stripInlineListMarkers(text: string): string {
+  const marks = [...text.matchAll(/(?:(?<=^)|(?<=\n)|(?<=[:.!?\]*_]\s))(\d{1,2})[.)]\s+(?=\S)/g)];
+  const keep: RegExpMatchArray[] = [];
+  let expected = 1;
+  for (const m of marks) if (Number(m[1]) === expected) { keep.push(m); expected++; }
+  if (keep.length < 2) return text; // one lone "1." is not evidence of a list
+  let out = "", at = 0;
+  for (const m of keep) { out += text.slice(at, m.index); at = m.index! + m[0].length; }
+  return out + text.slice(at);
 }
 
 const SECRET_WORDS = /\b(password|passcode|card number|credit card|debit card|cvv|cvc|security code|pin\b|social security|ssn|account number|iban|api key|secret|token)\b/i;
