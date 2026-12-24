@@ -26,7 +26,7 @@ First time only: copy `.env.production.example` to `.env`, fill it in, `chmod 60
 
 ## CI (`.github/workflows/ci.yml`)
 Runs on every push/PR: `npm ci` → prisma generate → migrate a real pgvector Postgres → typecheck → all tests (against real Postgres and Redis service containers) → server bundle → web production build → `npm audit --audit-level=critical`; a second job greps tracked files for key-shaped strings. No Gemini key in CI: the AI layer uses its labelled offline stand-ins, so **CI does not test answer quality**; run `npm run eval -w @supportflow/api -- --repeat=3` locally (real key) before changing prompts, models or thresholds.
-**Status:** the YAML parses and every command in it was run locally. The repository was first pushed to GitHub on 2026-12-04, which triggers the workflow; its result on GitHub has not been checked from this machine (see the Actions tab).
+**Status:** green on GitHub since 2026-12-24. The first two runs failed because a `.gitignore` rule (`storage/`) also hid `packages/integrations/src/storage/`; the rule is now anchored to the repo root (`/storage/`). If CI ever fails on a missing module, check `git check-ignore -v <file>` first.
 The browser journey (`npm run e2e -w @supportflow/web`) is NOT in CI: it needs a running stack and Chromium. Run it before each release, on a **disposable stack**, never against real data (it registers users and organisations):
 ```bash
 scripts/e2e-stack.sh start      # test DB + Redis db 14 + API :4101 + worker + web 127.0.0.1:3100 (.next-e2e); real Gemini from .env

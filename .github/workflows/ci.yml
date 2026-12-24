@@ -26,8 +26,8 @@ jobs:
       DATABASE_URL_TEST: postgresql://ci:ci@127.0.0.1:5432/supportflow_test
       REDIS_URL: redis://127.0.0.1:6379
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with: { node-version: 22, cache: npm }
       - run: npm ci
       - run: npm run db:generate
@@ -43,7 +43,7 @@ jobs:
   secrets-scan:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: No Gemini-style keys or session cookies in tracked files
         run: |
           if git grep -nIE 'AQ\.[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{20,}|sf_session=[A-Za-z0-9_-]{20,}' -- . ':!*.md'; then
